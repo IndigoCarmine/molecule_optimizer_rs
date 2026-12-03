@@ -29,6 +29,11 @@ default = []
 gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
 # MACE machine-learned potential evaluated with libtorch (see docs/mace-notes.md).
 mace = ["dep:tch"]
+# `mace`, with libtorch downloaded by the torch-sys build script (CPU build
+# of the version tch needs, into the target directory; set
+# TORCH_CUDA_VERSION=cu128 etc. for CUDA). `cargo run` / `cargo test` then
+# find the libtorch libraries without LIBTORCH or PATH.
+mace-download = ["mace", "tch/download-libtorch"]
 
 [dev-dependencies]
 criterion = "0.5"

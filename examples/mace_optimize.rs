@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! cargo run --features mace --example mace_optimize -- models/MACE-OFF23_small.molopt.pt [file.mol]
+//! (or `--features mace-download` to let the build download libtorch)
 //! ```
 //!
 //! The model file is written by `tools/mace/export_torchscript.py`; see

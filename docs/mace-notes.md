@@ -34,6 +34,27 @@
 
 ビルドと実行には Python を使わない。Python が要るのは、モデルを変換するときの 1 回だけ。
 
+### いちばん簡単な方法：`mace-download` feature
+
+`mace` の代わりに `mace-download` を指定すると、torch-sys の build script が libtorch 2.15.0（CPU 版）を pytorch.org からダウンロードして、`target/<profile>/build/torch-sys-*/out/libtorch` に展開する。`LIBTORCH` も PATH も設定しなくてよい。
+
+```sh
+cargo run --release --features mace-download --example mace_optimize
+cargo test --release --features mace-download --test mace_torchscript
+```
+
+- `cargo run` と `cargo test` は、build script が出力したリンク先のうち `target/` の中にあるものを、自動で PATH（Linux では `LD_LIBRARY_PATH`）に足す。そのため、実行時に DLL が見つかる。
+  - 2026-12-04 に Windows で確認した。このとき、`mace_torchscript` の 10 件のテストと `mace_optimize` が通った。
+- CUDA 版を使うときは、`TORCH_CUDA_VERSION=cu128` などを指定する。
+- `LIBTORCH` が設定されていると、ダウンロードせずにそちらを使う。
+- 欠点：
+  - ダウンロードした zip のハッシュを確かめない（https で取ってくるだけ）。
+  - 展開後は約 940 MB ある。
+  - profile ごと（debug と release）に別々にダウンロードされる。
+  - `cargo clean` で消える。
+- `target/` の外で実行ファイルを単体で動かすときは、下の「配布するとき」と同じく DLL を exe と同じフォルダに置く。
+- CI では使わず、SHA-256 を確かめられる下の手動の手順を使う。
+
 ### libtorch（公式の単体版）
 
 pytorch.org の libtorch 2.15.0（tch 0.27 が要求する版）を使う。リポジトリの直下に展開し、`.gitignore` に入れておく。
@@ -98,6 +119,7 @@ Windows の MSVC で、tch のどの版もそのままでは通らない。
 - 対応として、0.27.0 の typedef 名を `tch_module` に変えたコピーを `[patch.crates-io]` で使っている。Rust 側から見えるのは不透明なポインタだけなので、ABI は変わらない。
 - 上流（2026-12 時点の main）はまだ直っていない。
 - `[patch]` が効くのはこのリポジトリをルートにしてビルドするときだけで、crates.io に公開した後の利用者には効かない。上流が直ったらこのコピーを消す。
+  - したがって、crates.io から使う利用者は、Windows (MSVC) では `mace` も `mace-download` もビルドできない。Linux と macOS は影響を受けない。
 
 ## TorchScript の契約（interface version 1）
 

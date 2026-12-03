@@ -10,6 +10,7 @@ use molecule_optimizer_rs::calc::conformer::RandomTorsionGenerator;
 use molecule_optimizer_rs::calc::{
     self, ConformerSearchOptions, OptimizeOptions, ScanCoordinate, ScanOptions,
 };
+use molecule_optimizer_rs::core::cell::UnitCell;
 use molecule_optimizer_rs::ff::{ForceField, ForceFieldBuilder};
 use molecule_optimizer_rs::io::read_molfile;
 use molecule_optimizer_rs::ml::mace::{EV_TO_KCAL_PER_MOL, MaceBuilder, MaceModel, MaceOptions};
@@ -49,6 +50,7 @@ macro_rules! model_or_skip {
 
 struct RefMol {
     name: String,
+    /// Periodic records carry their cell (rows = lattice vectors).
     mol: Molecule,
     energy_ev: f64,
     forces: Vec<[f64; 3]>,
@@ -89,6 +91,23 @@ fn reference() -> Vec<RefMol> {
                     [f[0], f[1], f[2]]
                 })
                 .collect();
+            if let Some(c) = m.get("cell") {
+                let v: Vec<[f64; 3]> = c
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|r| {
+                        let r: Vec<f64> = r
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|x| x.as_f64().unwrap())
+                            .collect();
+                        [r[0], r[1], r[2]]
+                    })
+                    .collect();
+                mol.cell = Some(UnitCell::from_vectors(v[0], v[1], v[2]).unwrap());
+            }
             RefMol {
                 name: m["name"].as_str().unwrap().to_string(),
                 mol,
@@ -111,19 +130,39 @@ fn model_metadata() {
     assert_eq!(m.atomic_numbers(), &[1, 6, 7, 8, 9, 15, 16, 17, 35, 53]);
 }
 
+/// Energies and forces against mace-torch's `MACECalculator` (float64) on
+/// every reference structure: isolated molecules, distorted geometries,
+/// multi-molecule clusters (one past the 64-atom all-pairs limit of the
+/// neighbor list) and periodic cells (orthorhombic, triclinic, narrower
+/// than the cutoff).
 #[test]
 fn matches_mace_calculator() {
     let m = model_or_skip!();
     let refs = reference();
-    assert!(refs.len() >= 40);
-    let mut worst_e: f64 = 0.0;
-    let mut worst_f: f64 = 0.0;
+    assert!(
+        refs.len() >= 55,
+        "stale reference file: {} records",
+        refs.len()
+    );
+    let category = |r: &RefMol| {
+        if r.mol.cell.is_some() {
+            "periodic"
+        } else if r.name.ends_with("(distorted)") {
+            "distorted"
+        } else if r.name.ends_with("(dimer)") || r.name.ends_with("(cluster)") {
+            "multi-molecule"
+        } else {
+            "molecule"
+        }
+    };
+    // category -> (structures, max |dE| eV, max |dF| eV/Å)
+    let mut worst: std::collections::BTreeMap<&str, (usize, f64, f64)> = Default::default();
     for r in &refs {
         let z: Vec<u8> = r.mol.atoms().iter().map(|a| a.atomic_num).collect();
         let idx = m.node_indices(&z).unwrap();
-        let p = m.predict(&idx, &r.mol.flat_coords(), None, true).unwrap();
+        let pos = r.mol.flat_coords();
+        let p = m.predict(&idx, &pos, r.mol.cell.as_ref(), true).unwrap();
         let de = (p.energy_ev - r.energy_ev).abs();
-        worst_e = worst_e.max(de);
         assert!(
             de < 1e-6,
             "{}: E {} vs {}",
@@ -131,24 +170,50 @@ fn matches_mace_calculator() {
             p.energy_ev,
             r.energy_ev
         );
-        for (a, (f, g)) in p.forces_ev_per_a.unwrap().iter().zip(&r.forces).enumerate() {
+        let mut df: f64 = 0.0;
+        let f = p.forces_ev_per_a.unwrap();
+        assert_eq!(f.len(), r.forces.len());
+        for (a, (f, g)) in f.iter().zip(&r.forces).enumerate() {
             for k in 0..3 {
                 let d = (f[k] - g[k]).abs();
-                worst_f = worst_f.max(d);
+                df = df.max(d);
                 assert!(d < 1e-6, "{} atom {a}: F {f:?} vs {g:?}", r.name);
             }
         }
         // energy-only path gives the same energy
         let e0 = m
-            .predict(&idx, &r.mol.flat_coords(), None, false)
+            .predict(&idx, &pos, r.mol.cell.as_ref(), false)
             .unwrap()
             .energy_ev;
-        assert!((e0 - p.energy_ev).abs() < 1e-9);
+        assert!(
+            (e0 - p.energy_ev).abs() < 1e-9,
+            "{}: energy-only path",
+            r.name
+        );
+        let w = worst.entry(category(r)).or_default();
+        *w = (w.0 + 1, w.1.max(de), w.2.max(df));
     }
-    eprintln!(
-        "max |dE| = {worst_e:.2e} eV, max |dF| = {worst_f:.2e} eV/A over {} molecules",
-        refs.len()
-    );
+    for (c, (n, de, df)) in &worst {
+        eprintln!("{c:15} {n:3} structures: max |dE| = {de:.2e} eV, max |dF| = {df:.2e} eV/A");
+    }
+    for c in ["molecule", "distorted", "multi-molecule", "periodic"] {
+        assert!(
+            worst.contains_key(c),
+            "no {c} structures in the reference file"
+        );
+    }
+    // the periodic records must actually see their images
+    let periodic: Vec<&RefMol> = refs.iter().filter(|r| r.mol.cell.is_some()).collect();
+    for r in periodic {
+        let z: Vec<u8> = r.mol.atoms().iter().map(|a| a.atomic_num).collect();
+        let idx = m.node_indices(&z).unwrap();
+        let open = m.predict(&idx, &r.mol.flat_coords(), None, false).unwrap();
+        assert!(
+            (open.energy_ev - r.energy_ev).abs() > 1e-3,
+            "{}: cell has no effect",
+            r.name
+        );
+    }
 }
 
 #[test]

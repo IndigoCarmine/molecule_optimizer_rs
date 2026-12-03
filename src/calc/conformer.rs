@@ -2,6 +2,7 @@
 //! default), minimize each with a force field, and keep the unique
 //! low-energy conformers.
 
+use super::search::{self, Ranked};
 use super::{Frame, SharedBuilder, to_flat, to_points};
 use crate::core::geometry::{V3, kabsch_rmsd};
 use crate::core::{BondOrder, Molecule};
@@ -201,55 +202,35 @@ fn rmsd(a: &[V3], b: &[V3], atoms: &[usize]) -> f64 {
     kabsch_rmsd(&pa, &pb)
 }
 
+impl Ranked for Conformer {
+    fn energy(&self) -> f64 {
+        self.energy
+    }
+    fn rank_id(&self) -> usize {
+        self.id
+    }
+}
+
+fn is_duplicate(
+    a: &Conformer,
+    b: &Conformer,
+    atoms: &[usize],
+    opts: &ConformerSearchOptions,
+) -> bool {
+    (a.energy - b.energy).abs() < opts.energy_tolerance
+        && rmsd(&a.coords, &b.coords, atoms) < opts.rmsd_threshold
+}
+
 /// Deduplicates conformers (deterministic: by energy, then id).
 pub fn deduplicate(
-    mut confs: Vec<Conformer>,
+    confs: Vec<Conformer>,
     mol: &Molecule,
     opts: &ConformerSearchOptions,
 ) -> Vec<Conformer> {
-    confs.sort_by(|a, b| a.energy.total_cmp(&b.energy).then(a.id.cmp(&b.id)));
     let atoms = rmsd_atoms(mol, opts.rmsd_with_hydrogens);
-    let emin = confs.first().map(|c| c.energy).unwrap_or(0.0);
-    let mut out: Vec<Conformer> = Vec::new();
-    for c in confs {
-        if c.energy - emin > opts.energy_window {
-            break;
-        }
-        let dup = out.iter().any(|o| {
-            (o.energy - c.energy).abs() < opts.energy_tolerance
-                && rmsd(&o.coords, &c.coords, &atoms) < opts.rmsd_threshold
-        });
-        if !dup {
-            out.push(c);
-        }
-        if let Some(m) = opts.max_conformers {
-            if out.len() >= m {
-                break;
-            }
-        }
-    }
-    out
-}
-
-fn insert_found(
-    found: &mut Vec<Conformer>,
-    c: Conformer,
-    atoms: &[usize],
-    opts: &ConformerSearchOptions,
-) {
-    if let Some(pos) = found.iter().position(|o| {
-        (o.energy - c.energy).abs() < opts.energy_tolerance
-            && rmsd(&o.coords, &c.coords, atoms) < opts.rmsd_threshold
-    }) {
-        if c.energy < found[pos].energy {
-            found[pos] = c;
-        } else {
-            return;
-        }
-    } else {
-        found.push(c);
-    }
-    found.sort_by(|a, b| a.energy.total_cmp(&b.energy).then(a.id.cmp(&b.id)));
+    search::deduplicate(confs, opts.energy_window, opts.max_conformers, |a, b| {
+        is_duplicate(a, b, &atoms, opts)
+    })
 }
 
 fn run_one(
@@ -268,29 +249,9 @@ fn run_one(
                     .insert(id, (Stage::Generating, Frame::default()));
             });
             let mut obs = CtxObserver::new(ctx, |ctx, info| {
-                let dim = info.pos.len() / mol.num_atoms().max(1);
-                let coords: Vec<V3> = (0..mol.num_atoms())
-                    .map(|i| {
-                        [
-                            info.pos[dim * i],
-                            info.pos[dim * i + 1],
-                            info.pos[dim * i + 2],
-                        ]
-                    })
-                    .collect();
-                let (e, it) = (info.energy, info.iteration);
+                let frame = Frame::from_iteration(info, mol.num_atoms());
                 ctx.update(|s| {
-                    s.in_flight.insert(
-                        id,
-                        (
-                            Stage::Generating,
-                            Frame {
-                                coords,
-                                energy: e,
-                                iteration: it,
-                            },
-                        ),
-                    );
+                    s.in_flight.insert(id, (Stage::Generating, frame));
                 });
             });
             opts.generator.generate(mol, id, &mut obs)?
@@ -319,20 +280,9 @@ fn run_one(
                 );
             });
             let mut obs = CtxObserver::new(ctx, |ctx, info| {
-                let coords = to_points(info.pos);
-                let (e, it) = (info.energy, info.iteration);
+                let frame = Frame::from_iteration(info, mol.num_atoms());
                 ctx.update(|s| {
-                    s.in_flight.insert(
-                        id,
-                        (
-                            Stage::Optimizing,
-                            Frame {
-                                coords,
-                                energy: e,
-                                iteration: it,
-                            },
-                        ),
-                    );
+                    s.in_flight.insert(id, (Stage::Optimizing, frame));
                 });
             });
             optim::minimize_with(ff, &mut pos, &opts.minimize, false, &mut obs)
@@ -369,7 +319,9 @@ fn search(
                     match &r {
                         Ok(c) => {
                             s.completed += 1;
-                            insert_found(&mut s.found, c.clone(), &atoms, opts);
+                            search::insert_found(&mut s.found, c.clone(), |a, b| {
+                                is_duplicate(a, b, &atoms, opts)
+                            });
                         }
                         Err(Error::Cancelled) => {}
                         Err(_) => s.failed += 1,

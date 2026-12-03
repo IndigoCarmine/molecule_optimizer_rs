@@ -73,21 +73,6 @@ impl Graph {
     }
 }
 
-/// Directed graph without edge ids (RDL's `dPaths` graphs, built with
-/// `RDL_addEdge`).
-struct DGraph {
-    adj: Vec<Vec<usize>>,
-}
-
-impl DGraph {
-    fn add_edge(&mut self, from: usize, to: usize) {
-        if from == to || self.adj[from].contains(&to) {
-            return;
-        }
-        self.adj[from].push(to);
-    }
-}
-
 type Bits = Vec<u64>;
 
 fn bits_new(n: usize) -> Bits {
@@ -103,6 +88,19 @@ fn bits_xor(dst: &mut [u64], src: &[u64]) {
     for (d, s) in dst.iter_mut().zip(src) {
         *d ^= *s;
     }
+}
+fn bits_iter(b: &[u64]) -> impl Iterator<Item = usize> + '_ {
+    b.iter().enumerate().flat_map(|(w, &word)| {
+        let mut x = word;
+        std::iter::from_fn(move || {
+            if x == 0 {
+                return None;
+            }
+            let t = x.trailing_zeros() as usize;
+            x &= x - 1;
+            Some(w * 64 + t)
+        })
+    })
 }
 fn bits_empty(b: &[u64]) -> bool {
     b.iter().all(|&w| w == 0)
@@ -260,81 +258,119 @@ fn tarjan_bcc(g: &Graph) -> BccGraph {
 }
 
 // ---------------------------------------------------------------------------
-// All pairs shortest paths (RDLapsp.c)
+// Shortest paths (RDLapsp.c) and cycle families, Vismara's algorithm
+// (RDLcycleFams.c)
 // ---------------------------------------------------------------------------
+//
+// RDL computes dense all-pairs matrices (`dist`, `pred`, `reachable` and one
+// `dPaths` graph per root), i.e. O(V²) memory and, through
+// `pathsShareOnlyStart`, O(V³) time; for a large fused ring system such as a
+// graphene sheet (one biconnected component of thousands of atoms) that is
+// gigabytes. Here every root is handled on its own with scratch arrays that
+// are reset after use, and only the sparse shortest-path DAG (`dPaths`) of
+// each root is kept. The breadth-first searches stop at a depth `max_depth`:
+// all distances up to that depth are exact (BFS layers), so every family of
+// weight ≤ 2·max_depth is found with the same data, in the same order, as by
+// the unbounded search (see `rdkit_atom_rings_with` for why that suffices).
 
-struct SPathInfo {
-    pred: Vec<Vec<usize>>,
-    dist: Vec<Vec<usize>>,
-    reachable: Vec<Vec<bool>>,
-    d_paths: Vec<DGraph>,
+const INF: usize = usize::MAX;
+
+/// Shortest-path DAGs `U_r` (RDL's `dPaths[r]`): `vertex -> next vertices
+/// towards r`, kept only for vertices that have such edges.
+type DPaths = Vec<std::collections::HashMap<usize, Vec<usize>>>;
+
+fn dpath_add(d: &mut std::collections::HashMap<usize, Vec<usize>>, from: usize, to: usize) {
+    if from == to {
+        return;
+    }
+    let v = d.entry(from).or_default();
+    if !v.contains(&to) {
+        v.push(to);
+    }
 }
 
-fn all_pairs_shortest_paths(g: &Graph) -> SPathInfo {
-    const INF: usize = usize::MAX;
-    let n = g.v();
-    let mut spi = SPathInfo {
-        pred: vec![vec![INF; n]; n],
-        dist: vec![vec![INF; n]; n],
-        reachable: vec![vec![false; n]; n],
-        d_paths: (0..n)
-            .map(|_| DGraph {
-                adj: vec![Vec::new(); n],
-            })
-            .collect(),
-    };
-    let mut color = vec![false; n];
-    let mut queue: Vec<usize> = Vec::with_capacity(n);
-    for run in 1..3 {
-        for i in 0..n {
-            queue.clear();
-            for j in 0..n {
-                if run == 1 {
-                    spi.dist[i][j] = INF;
-                    spi.pred[i][j] = INF;
-                    spi.reachable[i][j] = false;
-                }
-                color[j] = false;
+/// Per-root BFS state (one row of RDL's matrices).
+struct Row {
+    dist: Vec<usize>,
+    pred: Vec<usize>,
+    reachable: Vec<bool>,
+    color: Vec<bool>,
+    queue: Vec<usize>,
+    /// vertices whose entries differ from the reset state
+    touched: Vec<usize>,
+}
+
+impl Row {
+    fn new(n: usize) -> Row {
+        Row {
+            dist: vec![INF; n],
+            pred: vec![INF; n],
+            reachable: vec![false; n],
+            color: vec![false; n],
+            queue: Vec::with_capacity(n),
+            touched: Vec::new(),
+        }
+    }
+    fn reset(&mut self) {
+        for &v in &self.touched {
+            self.dist[v] = INF;
+            self.pred[v] = INF;
+            self.reachable[v] = false;
+            self.color[v] = false;
+        }
+        self.touched.clear();
+    }
+    /// Both BFS runs of `RDL_AllPairsShortestPaths` for root `i`, expanding
+    /// only vertices closer than `max_depth`.
+    fn bfs(&mut self, g: &Graph, i: usize, max_depth: usize) {
+        for run in 1..3 {
+            for &v in &self.touched {
+                self.color[v] = false;
             }
-            spi.dist[i][i] = 0;
-            spi.pred[i][i] = i;
-            color[i] = true;
-            queue.push(i);
+            self.queue.clear();
+            if self.dist[i] == INF {
+                self.touched.push(i);
+            }
+            self.dist[i] = 0;
+            self.pred[i] = i;
+            self.color[i] = true;
+            self.queue.push(i);
             let mut head = 0;
-            while head < queue.len() {
-                let w = queue[head];
+            while head < self.queue.len() {
+                let w = self.queue[head];
                 head += 1;
+                if self.dist[w] >= max_depth {
+                    continue;
+                }
                 for &(j, _) in &g.adj[w] {
                     let precedes = run == 2
                         || (g.degree(j) == g.degree(i) && j < i)
                         || g.degree(j) < g.degree(i);
-                    if precedes && !color[j] {
-                        let dw1 = spi.dist[i][w].wrapping_add(1);
-                        if run == 2 && dw1 < spi.dist[i][j] {
-                            spi.reachable[i][j] = false;
+                    if precedes && !self.color[j] {
+                        if self.dist[j] == INF && self.pred[j] == INF && !self.reachable[j] {
+                            self.touched.push(j);
                         }
-                        if run == 1 || dw1 < spi.dist[i][j] {
-                            spi.pred[i][j] = w;
+                        let dw1 = self.dist[w].wrapping_add(1);
+                        if run == 2 && dw1 < self.dist[j] {
+                            self.reachable[j] = false;
                         }
-                        if spi.dist[i][j] > dw1 {
-                            spi.dist[i][j] = dw1;
+                        if run == 1 || dw1 < self.dist[j] {
+                            self.pred[j] = w;
                         }
-                        color[j] = true;
-                        queue.push(j);
+                        if self.dist[j] > dw1 {
+                            self.dist[j] = dw1;
+                        }
+                        self.color[j] = true;
+                        self.queue.push(j);
                         if run == 1 {
-                            spi.reachable[i][j] = true;
+                            self.reachable[j] = true;
                         }
                     }
                 }
             }
         }
     }
-    spi
 }
-
-// ---------------------------------------------------------------------------
-// Cycle families, Vismara's algorithm (RDLcycleFams.c)
-// ---------------------------------------------------------------------------
 
 struct CFam {
     weight: usize,
@@ -343,132 +379,130 @@ struct CFam {
     q: usize,
     /// `usize::MAX` for odd families
     x: usize,
-    prototype: Vec<bool>,
+    prototype: Bits,
     mark: bool,
 }
 
-fn paths_share_only_start(r: usize, y: usize, z: usize, g: &Graph, spi: &SPathInfo) -> bool {
-    let n = g.v();
-    let mut in_ry = vec![false; n];
-    let mut in_rz = vec![false; n];
-    in_ry[y] = true;
-    in_rz[z] = true;
+/// `RDL_pathsShareOnlyStart`: the shortest paths r→y and r→z have only r in
+/// common. Walks the two paths (O(path length)) instead of RDL's O(V) arrays.
+fn paths_share_only_start(r: usize, y: usize, z: usize, row: &Row, buf: &mut Vec<usize>) -> bool {
+    buf.clear();
     let mut pnt = y;
-    loop {
-        pnt = spi.pred[r][pnt];
-        in_ry[pnt] = true;
-        if pnt == r {
-            break;
-        }
+    while pnt != r {
+        buf.push(pnt);
+        pnt = row.pred[pnt];
     }
-    pnt = z;
-    loop {
-        pnt = spi.pred[r][pnt];
-        in_rz[pnt] = true;
-        if pnt == r {
-            break;
+    let mut pnt = z;
+    while pnt != r {
+        if buf.contains(&pnt) {
+            return false;
         }
+        pnt = row.pred[pnt];
     }
-    let mut count = 0;
-    for i in 0..n {
-        if count >= 2 {
-            break;
-        }
-        if in_ry[i] && in_rz[i] {
-            count += 1;
-        }
-    }
-    count == 1 && in_ry[r] && in_rz[r]
+    true
 }
 
-fn find_prototype(r: usize, y: usize, z: usize, x: usize, g: &Graph, spi: &SPathInfo) -> Vec<bool> {
-    let mut proto = vec![false; g.e()];
+fn find_prototype(r: usize, y: usize, z: usize, x: usize, g: &Graph, row: &Row) -> Bits {
+    let mut proto = bits_new(g.e());
     for start in [y, z] {
         let mut v1 = start;
         loop {
             let v2 = v1;
-            v1 = spi.pred[r][v1];
-            proto[g.edge_id(v1, v2)] = true;
+            v1 = row.pred[v1];
+            bit_set(&mut proto, g.edge_id(v1, v2));
             if v1 == r {
                 break;
             }
         }
     }
     if x == usize::MAX {
-        proto[g.edge_id(y, z)] = true;
+        bit_set(&mut proto, g.edge_id(y, z));
     } else {
-        proto[g.edge_id(y, x)] = true;
-        proto[g.edge_id(z, x)] = true;
+        bit_set(&mut proto, g.edge_id(y, x));
+        bit_set(&mut proto, g.edge_id(z, x));
     }
     proto
 }
 
-fn vismara(g: &Graph, spi: &mut SPathInfo) -> Vec<CFam> {
+/// `RDL_vismara` with breadth-first searches limited to `max_depth`; only
+/// families of weight ≤ `max_weight` are returned.
+fn vismara(g: &Graph, max_depth: usize, max_weight: usize) -> (Vec<CFam>, DPaths) {
     let n = g.v();
     let mut fams = Vec::new();
-    let mut even_cand: Vec<usize> = Vec::with_capacity(n);
+    let mut d_paths: DPaths = (0..n).map(|_| Default::default()).collect();
+    let mut row = Row::new(n);
+    let mut even_cand: Vec<usize> = Vec::new();
+    let mut buf: Vec<usize> = Vec::new();
+    let mut order: Vec<usize> = Vec::new();
     for rv in 0..n {
-        for yv in 0..n {
-            if !spi.reachable[rv][yv] {
-                continue;
-            }
+        row.bfs(g, rv, max_depth);
+        let dp = &mut d_paths[rv];
+        order.clear();
+        order.extend(row.touched.iter().copied().filter(|&v| row.reachable[v]));
+        order.sort_unstable();
+        for &yv in &order {
             even_cand.clear();
             for &(zv, _) in &g.adj[yv] {
-                if !spi.reachable[rv][zv] {
+                if !row.reachable[zv] {
                     continue;
                 }
-                if spi.dist[rv][zv] + 1 == spi.dist[rv][yv] {
+                if row.dist[zv] + 1 == row.dist[yv] {
                     even_cand.push(zv);
-                } else if spi.dist[rv][zv] != spi.dist[rv][yv] + 1
+                } else if row.dist[zv] != row.dist[yv] + 1
                     && (g.degree(zv) < g.degree(yv) || (g.degree(zv) == g.degree(yv) && zv < yv))
-                    && paths_share_only_start(rv, yv, zv, g, spi)
+                    && paths_share_only_start(rv, yv, zv, &row, &mut buf)
                 {
-                    fams.push(CFam {
-                        weight: spi.dist[rv][yv] + spi.dist[rv][zv] + 1,
-                        r: rv,
-                        p: yv,
-                        q: zv,
-                        x: usize::MAX,
-                        prototype: find_prototype(rv, yv, zv, usize::MAX, g, spi),
-                        mark: false,
-                    });
+                    let weight = row.dist[yv] + row.dist[zv] + 1;
+                    if weight <= max_weight {
+                        fams.push(CFam {
+                            weight,
+                            r: rv,
+                            p: yv,
+                            q: zv,
+                            x: usize::MAX,
+                            prototype: find_prototype(rv, yv, zv, usize::MAX, g, &row),
+                            mark: false,
+                        });
+                    }
                 }
-                if spi.dist[rv][zv] == 1 {
-                    spi.d_paths[rv].add_edge(zv, rv);
+                if row.dist[zv] == 1 {
+                    dpath_add(dp, zv, rv);
                 }
             }
             for i in 0..even_cand.len() {
                 let pv = even_cand[i];
                 for &qv in &even_cand[i + 1..] {
-                    if paths_share_only_start(rv, pv, qv, g, spi) {
+                    let weight = row.dist[pv] + row.dist[qv] + 2;
+                    if weight <= max_weight && paths_share_only_start(rv, pv, qv, &row, &mut buf) {
                         fams.push(CFam {
-                            weight: spi.dist[rv][pv] + spi.dist[rv][qv] + 2,
+                            weight,
                             r: rv,
                             p: pv,
                             q: qv,
                             x: yv,
-                            prototype: find_prototype(rv, pv, qv, yv, g, spi),
+                            prototype: find_prototype(rv, pv, qv, yv, g, &row),
                             mark: false,
                         });
                     }
                 }
             }
             for &pv in &even_cand {
-                spi.d_paths[rv].add_edge(yv, pv);
+                dpath_add(dp, yv, pv);
             }
         }
+        row.reset();
     }
-    fams
+    (fams, d_paths)
 }
 
 /// `RDL_findCycleFams`.
-fn find_cycle_fams(g: &Graph, spi: &mut SPathInfo) -> Vec<CFam> {
-    let mut fams = vismara(g, spi);
+fn find_cycle_fams(g: &Graph, max_depth: usize) -> (Vec<CFam>, DPaths) {
+    let (mut fams, d_paths) = vismara(g, max_depth, 2 * max_depth);
     // RDL sorts the families by weight with `qsort`; the reference RDKit
     // build keeps ties in generation order, i.e. behaves as a stable sort
     // (verified on all fixtures of tests/ring_reference.rs).
     fams.sort_by_key(|f| f.weight);
-    fams
+    (fams, d_paths)
 }
 
 // ---------------------------------------------------------------------------
@@ -489,7 +523,8 @@ impl UrfInfo {
     }
 }
 
-fn check_dependencies(fams: &mut [CFam], g: &Graph, u: &mut UrfInfo) {
+/// Marks the relevant families and returns the rank of their prototypes.
+fn check_dependencies(fams: &mut [CFam], g: &Graph, u: &mut UrfInfo) -> usize {
     let nof_weights = u.nof_protos.len();
     if fams.len() < 3 {
         for i in 0..nof_weights {
@@ -500,21 +535,11 @@ fn check_dependencies(fams: &mut [CFam], g: &Graph, u: &mut UrfInfo) {
         for f in fams.iter_mut() {
             f.mark = true;
         }
-        return;
+        // rank of at most two non-empty, pairwise distinct prototypes
+        return fams.len();
     }
     let ne = g.e();
-    let mut protos: Vec<Bits> = fams
-        .iter()
-        .map(|f| {
-            let mut b = bits_new(ne);
-            for (k, &on) in f.prototype.iter().enumerate() {
-                if on {
-                    bit_set(&mut b, k);
-                }
-            }
-            b
-        })
-        .collect();
+    let mut protos: Vec<Bits> = fams.iter().map(|f| f.prototype.clone()).collect();
     let mut basis: Vec<Bits> = Vec::new();
     let mut relevant: Vec<Bits> = Vec::new();
     let mut relevant_map: Vec<usize> = Vec::new();
@@ -568,49 +593,50 @@ fn check_dependencies(fams: &mut [CFam], g: &Graph, u: &mut UrfInfo) {
             }
         }
     }
+    basis.len()
 }
 
 /// `RDL_giveEdges`.
 fn give_edges(
     a: usize,
     b: usize,
-    out: &mut [bool],
+    out: &mut Bits,
     g: &Graph,
-    spi: &SPathInfo,
-    visited: &mut [bool],
+    d_paths: &DPaths,
+    visited: &mut std::collections::HashSet<usize>,
 ) {
     if a == b {
         return;
     }
-    visited[b] = true;
-    for &vertex in &spi.d_paths[a].adj[b] {
-        out[g.edge_id(b, vertex)] = true;
-        if !visited[vertex] {
-            give_edges(a, vertex, out, g, spi, visited);
+    visited.insert(b);
+    for &vertex in d_paths[a].get(&b).map(Vec::as_slice).unwrap_or(&[]) {
+        bit_set(out, g.edge_id(b, vertex));
+        if !visited.contains(&vertex) {
+            give_edges(a, vertex, out, g, d_paths, visited);
         }
     }
 }
 
 /// `RDL_findEdges`: all edges of all cycles of a family.
-fn find_edges(f: &CFam, g: &Graph, spi: &SPathInfo) -> Vec<bool> {
-    let mut edges = vec![false; g.e()];
-    let mut visited = vec![false; g.v().max(g.e())];
-    give_edges(f.r, f.p, &mut edges, g, spi, &mut visited);
-    visited.iter_mut().for_each(|v| *v = false);
-    give_edges(f.r, f.q, &mut edges, g, spi, &mut visited);
+fn find_edges(f: &CFam, g: &Graph, d_paths: &DPaths) -> Bits {
+    let mut edges = bits_new(g.e());
+    let mut visited = std::collections::HashSet::new();
+    give_edges(f.r, f.p, &mut edges, g, d_paths, &mut visited);
+    visited.clear();
+    give_edges(f.r, f.q, &mut edges, g, d_paths, &mut visited);
     if f.x != usize::MAX {
-        edges[g.edge_id(f.x, f.p)] = true;
-        edges[g.edge_id(f.x, f.q)] = true;
+        bit_set(&mut edges, g.edge_id(f.x, f.p));
+        bit_set(&mut edges, g.edge_id(f.x, f.q));
     } else {
-        edges[g.edge_id(f.p, f.q)] = true;
+        bit_set(&mut edges, g.edge_id(f.p, f.q));
     }
     edges
 }
 
-fn check_edges(fams: &[CFam], g: &Graph, u: &mut UrfInfo, spi: &SPathInfo) {
+fn check_edges(fams: &[CFam], g: &Graph, u: &mut UrfInfo, d_paths: &DPaths) {
     for i in 0..u.nof_protos.len() {
         let np = u.nof_protos[i];
-        let mut edge_sets: Vec<Option<Vec<bool>>> = vec![None; np];
+        let mut edge_sets: Vec<Option<Bits>> = vec![None; np];
         for j in 0..np {
             for k in j + 1..np {
                 if !u.urf_rel[i][j][k] {
@@ -618,12 +644,12 @@ fn check_edges(fams: &[CFam], g: &Graph, u: &mut UrfInfo, spi: &SPathInfo) {
                 }
                 for t in [j, k] {
                     if edge_sets[t].is_none() {
-                        edge_sets[t] = Some(find_edges(&fams[u.idx(i, t)], g, spi));
+                        edge_sets[t] = Some(find_edges(&fams[u.idx(i, t)], g, d_paths));
                     }
                 }
                 let ej = edge_sets[j].as_ref().unwrap();
                 let ek = edge_sets[k].as_ref().unwrap();
-                let shared = ej.iter().zip(ek).any(|(&a, &b)| a && b);
+                let shared = ej.iter().zip(ek).any(|(&a, &b)| a & b != 0);
                 u.urf_rel[i][j][k] = shared;
                 u.urf_rel[i][k][j] = shared;
             }
@@ -667,7 +693,8 @@ fn find_transitive_closure(u: &mut UrfInfo) {
 
 /// `RDL_checkURFRelation` (`RDL_initUrfInfo`, `RDL_findRelations`,
 /// `RDL_fillURFs`).
-fn check_urf_relation(fams: &mut [CFam], g: &Graph, spi: &SPathInfo) -> UrfInfo {
+/// Also returns the rank of the relevant families' prototypes.
+fn check_urf_relation(fams: &mut [CFam], g: &Graph, d_paths: &DPaths) -> (UrfInfo, usize) {
     let mut nof_protos: Vec<usize> = Vec::new();
     let mut curr = fams[0].weight;
     nof_protos.push(0);
@@ -687,8 +714,8 @@ fn check_urf_relation(fams: &mut [CFam], g: &Graph, spi: &SPathInfo) -> UrfInfo 
         urf_rel,
         urfs: Vec::new(),
     };
-    check_dependencies(fams, g, &mut u);
-    check_edges(fams, g, &mut u, spi);
+    let rank = check_dependencies(fams, g, &mut u);
+    check_edges(fams, g, &mut u, d_paths);
     find_transitive_closure(&mut u);
     // RDL_fillURFs
     for i in 0..u.nof_protos.len() {
@@ -707,7 +734,7 @@ fn check_urf_relation(fams: &mut [CFam], g: &Graph, spi: &SPathInfo) -> UrfInfo 
             }
         }
     }
-    u
+    (u, rank)
 }
 
 // ---------------------------------------------------------------------------
@@ -716,22 +743,22 @@ fn check_urf_relation(fams: &mut [CFam], g: &Graph, spi: &SPathInfo) -> UrfInfo 
 
 /// All shortest paths from `p` back to `r` in `U_r`, as edge bitsets, in the
 /// order of RDL's path iterator (`RDL_listPaths`, mode 'b').
-fn list_paths(r: usize, p: usize, g: &Graph, spi: &SPathInfo) -> Vec<Bits> {
-    fn rec(r: usize, v: usize, g: &Graph, spi: &SPathInfo, cur: &mut Bits, out: &mut Vec<Bits>) {
+fn list_paths(r: usize, p: usize, g: &Graph, d_paths: &DPaths) -> Vec<Bits> {
+    fn rec(r: usize, v: usize, g: &Graph, dp: &DPaths, cur: &mut Bits, out: &mut Vec<Bits>) {
         if v == r {
             out.push(cur.clone());
             return;
         }
-        for &w in &spi.d_paths[r].adj[v] {
+        for &w in dp[r].get(&v).map(Vec::as_slice).unwrap_or(&[]) {
             let saved = cur.clone();
             bit_set(cur, g.edge_id(v, w));
-            rec(r, w, g, spi, cur, out);
+            rec(r, w, g, dp, cur, out);
             *cur = saved;
         }
     }
     let mut out = Vec::new();
     let mut cur = bits_new(g.e());
-    rec(r, p, g, spi, &mut cur, &mut out);
+    rec(r, p, g, d_paths, &mut cur, &mut out);
     out
 }
 
@@ -783,6 +810,40 @@ fn cycle_to_atom_ring(edges: &[[usize; 2]]) -> Vec<usize> {
     ring
 }
 
+/// Initial search depth of [`relevant_families`]: rings of up to
+/// `2 * INITIAL_DEPTH` atoms are found in the first pass.
+const INITIAL_DEPTH: usize = 4;
+
+/// Cycle families of one biconnected component with their URFs.
+///
+/// Shortest paths are searched only to depth `D` (starting at
+/// [`INITIAL_DEPTH`]), which yields exactly the families of weight ≤ 2D of
+/// the unbounded search, in the same order. A family is relevant iff its
+/// prototype is independent of the prototypes of strictly smaller weight, so
+/// once the relevant families of weight ≤ 2D span the whole cycle space
+/// (rank = E − V + 1) every heavier family is irrelevant and the result
+/// equals that of the unbounded search. Otherwise `D` is doubled; with
+/// `D ≥ V` the search is unbounded.
+fn relevant_families(g: &Graph, initial_depth: usize) -> Option<(Vec<CFam>, DPaths, UrfInfo)> {
+    let nu = g.e() + 1 - g.v();
+    let mut depth = initial_depth.max(1);
+    loop {
+        let unbounded = depth >= g.v();
+        let (mut fams, d_paths) = find_cycle_fams(g, if unbounded { INF / 4 } else { depth });
+        if fams.is_empty() {
+            if unbounded {
+                return None;
+            }
+        } else {
+            let (uinfo, rank) = check_urf_relation(&mut fams, g, &d_paths);
+            if unbounded || rank >= nu {
+                return Some((fams, d_paths, uinfo));
+            }
+        }
+        depth *= 2;
+    }
+}
+
 /// RDKit's ring set and order (`symmetrizeSSSR` with the default RDL
 /// algorithm): normalized atom rings.
 pub fn rdkit_atom_rings(mol: &Molecule) -> Vec<Vec<usize>> {
@@ -792,6 +853,10 @@ pub fn rdkit_atom_rings(mol: &Molecule) -> Vec<Vec<usize>> {
 /// [`rdkit_atom_rings`] with RDKit's `includeDativeBonds` option of
 /// `symmetrizeSSSR` (dative bonds count as ring bonds when `true`).
 pub fn rdkit_atom_rings_with(mol: &Molecule, include_dative: bool) -> Vec<Vec<usize>> {
+    atom_rings_impl(mol, include_dative, INITIAL_DEPTH)
+}
+
+fn atom_rings_impl(mol: &Molecule, include_dative: bool, initial_depth: usize) -> Vec<Vec<usize>> {
     // findRingFamilies: zero-order (and, by default, dative) bonds are not
     // ring candidates
     let mut graph = Graph::new(mol.num_atoms().max(1));
@@ -805,17 +870,14 @@ pub fn rdkit_atom_rings_with(mol: &Molecule, include_dative: bool) -> Vec<Vec<us
     let bccs = tarjan_bcc(&graph);
     let mut rings = Vec::new();
     for (bi, g) in bccs.graphs.iter().enumerate() {
-        let mut spi = all_pairs_shortest_paths(g);
-        let mut fams = find_cycle_fams(g, &mut spi);
-        if fams.is_empty() {
+        let Some((fams, d_paths, uinfo)) = relevant_families(g, initial_depth) else {
             continue;
-        }
-        let uinfo = check_urf_relation(&mut fams, g, &spi);
+        };
         for urf in &uinfo.urfs {
             for &fi in urf {
                 let f = &fams[fi];
-                let p1 = list_paths(f.r, f.p, g, &spi);
-                let p2 = list_paths(f.r, f.q, g, &spi);
+                let p1 = list_paths(f.r, f.p, g, &d_paths);
+                let p2 = list_paths(f.r, f.q, g, &d_paths);
                 for a in &p1 {
                     for b in &p2 {
                         let mut cyc = a.clone();
@@ -828,8 +890,7 @@ pub fn rdkit_atom_rings_with(mol: &Molecule, include_dative: bool) -> Vec<Vec<us
                         } else {
                             bit_set(&mut cyc, g.edge_id(f.p, f.q));
                         }
-                        let edges: Vec<[usize; 2]> = (0..g.e())
-                            .filter(|&k| bit_test(&cyc, k))
+                        let edges: Vec<[usize; 2]> = bits_iter(&cyc)
                             .map(|k| graph.edges[bccs.edge_from[bi][k]])
                             .collect();
                         rings.push(cycle_to_atom_ring(&edges));
@@ -844,6 +905,85 @@ pub fn rdkit_atom_rings_with(mol: &Molecule, include_dative: bool) -> Vec<Vec<us
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::Atom;
+    use rand::{Rng, SeedableRng};
+
+    fn graph_mol(n: usize, edges: &[(usize, usize)]) -> Molecule {
+        let mut m = Molecule::new();
+        for _ in 0..n {
+            m.add_atom(Atom::new(6), [0.0; 3]);
+        }
+        for &(a, b) in edges {
+            if a != b && m.bond_between(a, b).is_none() {
+                m.add_bond(a, b, BondOrder::Single);
+            }
+        }
+        m
+    }
+
+    /// The depth-limited search gives exactly the rings (and order) of the
+    /// unbounded one, i.e. of RingDecomposerLib.
+    fn assert_same(m: &Molecule) {
+        let unbounded = atom_rings_impl(m, false, usize::MAX / 8);
+        for d in [1, 2, 3, INITIAL_DEPTH] {
+            assert_eq!(atom_rings_impl(m, false, d), unbounded, "initial depth {d}");
+        }
+    }
+
+    #[test]
+    fn bounded_search_matches_unbounded_on_random_graphs() {
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(7);
+        for _ in 0..400 {
+            let n = rng.gen_range(3..40);
+            let mut edges: Vec<(usize, usize)> = (1..n).map(|i| (rng.gen_range(0..i), i)).collect();
+            for _ in 0..rng.gen_range(0..n) {
+                edges.push((rng.gen_range(0..n), rng.gen_range(0..n)));
+            }
+            assert_same(&graph_mol(n, &edges));
+        }
+    }
+
+    #[test]
+    fn bounded_search_matches_unbounded_on_large_rings() {
+        // macrocycles, a long bridge, nested rings and a grid
+        let ring = |n: usize| (0..n).map(|i| (i, (i + 1) % n)).collect::<Vec<_>>();
+        assert_same(&graph_mol(30, &ring(30)));
+        let mut e = ring(24);
+        e.push((0, 12));
+        assert_same(&graph_mol(24, &e));
+        let mut e = ring(40);
+        e.extend([(0, 20), (5, 35), (10, 30)]);
+        assert_same(&graph_mol(40, &e));
+        let (w, h) = (9, 7);
+        let mut e = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                if x + 1 < w {
+                    e.push((i, i + 1));
+                }
+                if y + 1 < h {
+                    e.push((i, i + w));
+                }
+            }
+        }
+        assert_same(&graph_mol(w * h, &e));
+        // honeycomb (graphene-like) patch
+        let (w, h) = (16, 8);
+        let mut e = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                if x + 1 < w {
+                    e.push((i, i + 1));
+                }
+                if y + 1 < h && (x + y) % 2 == 0 {
+                    e.push((i, i + w));
+                }
+            }
+        }
+        assert_same(&graph_mol(w * h, &e));
+    }
 
     #[test]
     fn normalize() {

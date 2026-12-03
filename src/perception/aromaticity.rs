@@ -5,7 +5,7 @@
 use super::rings::RingInfo;
 use crate::core::element::more_electronegative;
 use crate::core::{BondOrder, Molecule, element};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 const MAX_FUSED_AROMATIC_RING_SIZE: usize = 24;
 
@@ -223,17 +223,21 @@ fn pick_fused_rings(
     }
 }
 
+/// `true` if the rings `rids` form one connected (fused) group in `neigh`.
+/// Only the rings of `rids` are visited (RDKit marks every other ring as done
+/// in an array over all rings, which is O(#rings) per call).
 fn check_fused(rids: &[usize], neigh: &BTreeMap<usize, Vec<usize>>) -> bool {
-    let n = neigh.len();
-    let mut done = vec![false; n];
-    for &r in neigh.keys() {
-        if !rids.contains(&r) {
-            done[r] = true;
+    let mut seen: Vec<usize> = vec![rids[0]];
+    let mut stack = vec![rids[0]];
+    while let Some(r) = stack.pop() {
+        for &nb in &neigh[&r] {
+            if rids.contains(&nb) && !seen.contains(&nb) {
+                seen.push(nb);
+                stack.push(nb);
+            }
         }
     }
-    let mut fused = Vec::new();
-    pick_fused_rings(rids[0], neigh, &mut fused, &mut done);
-    fused.len() == rids.len()
+    seen.len() == rids.len()
 }
 
 fn make_ring_neighbor_map(
@@ -241,23 +245,45 @@ fn make_ring_neighbor_map(
     max_size: usize,
     max_overlap: usize,
 ) -> BTreeMap<usize, Vec<usize>> {
-    let mut m: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    // Same map as RDKit's all-pairs loop (each neighbor list ascending), but
+    // only rings that share a bond are compared.
+    let eligible = |i: usize| !(max_size > 0 && brings[i].len() > max_size);
+    let mut by_bond: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (i, r) in brings.iter().enumerate() {
+        if eligible(i) {
+            for &b in r {
+                by_bond.entry(b).or_default().push(i);
+            }
+        }
+    }
+    let mut m: BTreeMap<usize, Vec<usize>> = (0..brings.len()).map(|i| (i, Vec::new())).collect();
+    let mut shared: HashMap<usize, usize> = HashMap::new();
     for i in 0..brings.len() {
-        m.entry(i).or_default();
-        if max_size > 0 && brings[i].len() > max_size {
+        if !eligible(i) {
             continue;
         }
+        shared.clear();
         let s1: HashSet<usize> = brings[i].iter().copied().collect();
-        for j in i + 1..brings.len() {
-            if max_size > 0 && brings[j].len() > max_size {
-                continue;
-            }
-            let inter = brings[j].iter().filter(|b| s1.contains(b)).count();
-            if inter > 0 && (max_overlap == 0 || inter <= max_overlap) {
-                m.entry(i).or_default().push(j);
-                m.entry(j).or_default().push(i);
+        for &b in &s1 {
+            for &j in &by_bond[&b] {
+                if j > i {
+                    *shared.entry(j).or_default() += 1;
+                }
             }
         }
+        let mut js: Vec<usize> = shared
+            .iter()
+            .filter(|&(_, &inter)| max_overlap == 0 || inter <= max_overlap)
+            .map(|(&j, _)| j)
+            .collect();
+        js.sort_unstable();
+        for j in js {
+            m.get_mut(&i).unwrap().push(j);
+            m.get_mut(&j).unwrap().push(i);
+        }
+    }
+    for v in m.values_mut() {
+        v.sort_unstable();
     }
     m
 }
@@ -308,7 +334,6 @@ fn apply_huckel_to_fused(
     }
     let n_ring_bonds = fused_bonds.len();
     let mut done_bonds: BTreeSet<usize> = BTreeSet::new();
-    let natoms = mol.num_atoms();
     let mut cur_size = 0;
     loop {
         if cur_size == 2 && nrings > 300 {
@@ -324,15 +349,25 @@ fn apply_huckel_to_fused(
             if !ring_neighs.is_empty() && !check_fused(&cur_rs, ring_neighs) {
                 return;
             }
-            let mut ats = vec![0usize; natoms];
-            for &r in &cur_rs {
-                for &a in &srings[r] {
-                    ats[a] += 1;
-                }
-            }
-            let unon: Vec<usize> = (0..natoms)
-                .filter(|&i| ats[i] == 1 || ats[i] == 2)
+            // atoms in one or two of the rings, ascending (sparse count
+            // instead of an array over all atoms)
+            let mut ats: Vec<usize> = cur_rs
+                .iter()
+                .flat_map(|&r| srings[r].iter().copied())
                 .collect();
+            ats.sort_unstable();
+            let mut unon: Vec<usize> = Vec::new();
+            let mut k = 0;
+            while k < ats.len() {
+                let mut e = k + 1;
+                while e < ats.len() && ats[e] == ats[k] {
+                    e += 1;
+                }
+                if e - k <= 2 {
+                    unon.push(ats[k]);
+                }
+                k = e;
+            }
             if apply_huckel(&unon, edon, min_ring_size) {
                 to_mark.push(cur_rs);
             }

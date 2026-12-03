@@ -15,19 +15,7 @@ use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// Produces starting geometries. `conf_id` selects the (deterministic)
-/// random stream, so results do not depend on scheduling.
-pub trait ConformerGenerator: Send + Sync {
-    fn name(&self) -> &str;
-    /// Generates conformer `conf_id`. The observer sees internal
-    /// minimization steps (positions may be 4D); it may stop the run.
-    fn generate(
-        &self,
-        mol: &Molecule,
-        conf_id: usize,
-        observer: &mut dyn Observer,
-    ) -> Result<Vec<V3>>;
-}
+pub use crate::optim::ConformerGenerator;
 
 /// Simple generator: random rotations about rotatable bonds of the input
 /// geometry (no ring sampling). Useful when the input geometry is good.

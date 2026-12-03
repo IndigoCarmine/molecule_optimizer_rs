@@ -2,7 +2,7 @@
 
 use super::cell::UnitCell;
 use super::element::element;
-use crate::perception::rings::RingInfo;
+use super::rings::RingInfo;
 use std::collections::BTreeMap;
 
 /// Bond order / type (mirrors the subset of RDKit `Bond::BondType` we need).
@@ -546,14 +546,6 @@ impl Molecule {
             out.push(members);
         }
         out
-    }
-
-    /// Ring info, computing it on demand if needed.
-    pub fn rings(&mut self) -> &RingInfo {
-        if self.ring_info.is_none() {
-            self.ring_info = Some(RingInfo::compute(self));
-        }
-        self.ring_info.as_ref().unwrap()
     }
 
     /// Ring info if already computed.

@@ -1,11 +1,10 @@
 //! [`ConformerGenerator`] implementation backed by the ETKDG port.
 
 use super::{EmbedParams, Embedding};
-use crate::calc::conformer::ConformerGenerator;
 use crate::core::Molecule;
 use crate::core::geometry::V3;
 use crate::error::{Error, Result};
-use crate::optim::Observer;
+use crate::optim::{ConformerGenerator, Observer};
 use std::sync::{Arc, Mutex};
 
 /// Generates conformer `conf_id` exactly like conformer `conf_id` of RDKit

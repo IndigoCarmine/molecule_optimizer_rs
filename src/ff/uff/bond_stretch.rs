@@ -93,3 +93,30 @@ impl BondStretchContrib {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ff::uff::params::params;
+
+    #[test]
+    fn rest_lengths_hand_checked() {
+        // C_3 - C_3 single: no corrections at all
+        let c3 = params("C_3").unwrap();
+        assert!((calc_bond_rest_length(1.0, c3, c3) - 1.514).abs() < 1e-12);
+        // C_R - C_R aromatic: 1.458 - 0.1332 * 1.458 * ln(1.5)
+        let cr = params("C_R").unwrap();
+        let expect = 1.458 - 0.1332 * 1.458 * 1.5f64.ln();
+        assert!((calc_bond_rest_length(1.5, cr, cr) - expect).abs() < 1e-12);
+        assert!((calc_bond_rest_length(1.5, cr, cr) - 1.379_256_405_400_789).abs() < 1e-12);
+        // C_3 - H_: electronegativity correction only
+        let h = params("H_").unwrap();
+        let (ri, rj, xi, xj) = (0.757f64, 0.354f64, 5.343f64, 4.528f64);
+        let ren = ri * rj * (xi.sqrt() - xj.sqrt()).powi(2) / (xi * ri + xj * rj);
+        let r = calc_bond_rest_length(1.0, c3, h);
+        assert!((r - (1.111 - ren)).abs() < 1e-12);
+        assert!((r - 1.1094).abs() < 1e-3);
+        // symmetric
+        assert_eq!(r, calc_bond_rest_length(1.0, h, c3));
+    }
+}

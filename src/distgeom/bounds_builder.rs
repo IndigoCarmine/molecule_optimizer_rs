@@ -9,8 +9,9 @@
 //! BSD-3-Clause.
 
 use super::bounds::BoundsMatrix;
-use super::uff_params::{calc_bond_rest_length, uff_atom_params};
 use crate::core::{BondOrder, BondStereo, Hybridization, Molecule, element};
+use crate::ff::uff::atom_typer::atom_types_and_params;
+use crate::ff::uff::bond_stretch::calc_bond_rest_length;
 use crate::perception::rings::RingInfo;
 use std::collections::{BTreeMap, HashSet};
 use std::f64::consts::PI;
@@ -268,7 +269,7 @@ fn squish_bond(cx: &Ctx, b: usize) -> bool {
 }
 
 fn set12_bounds(cx: &Ctx, mmat: &mut BoundsMatrix, acc: &mut ComputedData) -> bool {
-    let (params, _found_all) = uff_atom_params(cx.mol);
+    let (_labels, params, _found_all) = atom_types_and_params(cx.mol);
     let mut squish = vec![false; cx.na];
     for b in 0..cx.nb {
         if squish_bond(cx, b) {

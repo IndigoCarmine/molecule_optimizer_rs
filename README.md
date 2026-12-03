@@ -35,7 +35,7 @@ let res = calc::optimize::optimize(&mol, &builder, &OptimizeOptions::default())?
 
 - Model files are converted from mace-torch `.model` files with `tools/mace/export_torchscript.py` (a uv project in `tools/mace`). On MACE-OFF23 the results agree with mace-torch's own ASE calculator to 2e-12 eV.
 - **No model weights ship with this crate.** Each model keeps its own license: MACE-OFF23/24 are under the Academic Software License (no commercial use), so the weights and files converted from them must not be redistributed with this crate.
-- Building needs libtorch 2.15 (set `LIBTORCH`, or `LIBTORCH_USE_PYTORCH=1` with a matching PyTorch). `torch-sys` comes from `third_party/torch-sys` through `[patch.crates-io]`: a copy of 0.27.0 with the fix MSVC needs (see `third_party/torch-sys/PATCHED.md`).
+- Building and running need only libtorch 2.15.0 (the standalone C++ distribution from pytorch.org; set `LIBTORCH` and put its `lib` directory on the DLL / library path), no Python. Python is used once per model, to convert it. `torch-sys` comes from `third_party/torch-sys` through `[patch.crates-io]`: a copy of 0.27.0 with the fix MSVC needs (see `third_party/torch-sys/PATCHED.md`).
 - Setup, file format and caveats: `docs/mace-notes.md`.
 
 ## Usage

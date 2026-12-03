@@ -11,7 +11,7 @@
 | `src/ml/mace/mod.rs` | `MaceModel`（読み込んだモデル。`Arc` で共有する）、`MaceBuilder`（`ForceFieldBuilder`）、単位の換算 |
 | `src/ml/mace/torchscript.rs` | TorchScript backend（tch の `CModule`） |
 | `src/ml/mace/contrib.rs` | `MaceContrib`。系全体を 1 つの不透明な `Contrib` として扱う |
-| `tools/mace/` | uv のプロジェクト。export スクリプトと参照値の生成スクリプトを置く |
+| `tools/mace/` | uv のプロジェクト。export スクリプトと参照値の生成スクリプトを置く（Python が要るのはここだけ） |
 | `third_party/torch-sys/` | torch-sys 0.27.0 に MSVC 用の修正を入れたもの（`PATCHED.md`） |
 
 - `MaceBuilder::build` は `ContribForceField` を返す。中身は `MaceContrib` 1 個と、指定された拘束だけ。
@@ -32,27 +32,59 @@
 
 ## 準備（Windows で確認済み）
 
+ビルドと実行には Python を使わない。Python が要るのは、モデルを変換するときの 1 回だけ。
+
+### libtorch（公式の単体版）
+
+pytorch.org の libtorch 2.15.0（tch 0.27 が要求する版）を使う。リポジトリの直下に展開し、`.gitignore` に入れておく。
+
 ```sh
-# 1. Python 環境（torch 2.15.0 CPU、mace-torch、ase）
-cd tools/mace && uv sync --python 3.12 && cd ../..
+# Windows, CPU 版（約 200 MB）
+curl -L -o libtorch.zip \
+  "https://download.pytorch.org/libtorch/cpu/libtorch-win-shared-with-deps-2.15.0%2Bcpu.zip"
+mkdir libtorch-2.15.0-cpu && unzip -q libtorch.zip -d libtorch-2.15.0-cpu   # → libtorch-2.15.0-cpu/libtorch/
+```
 
-# 2. モデルの取得（ASL に同意したうえで）と変換
-curl -L -o models/MACE-OFF23_small.model \
-  https://github.com/ACEsuit/mace-off/raw/main/mace_off23/MACE-OFF23_small.model
-tools/mace/.venv/Scripts/python tools/mace/export_torchscript.py \
-  models/MACE-OFF23_small.model models/MACE-OFF23_small.molopt.pt
+- 2026-12-03 に取得した zip の SHA-256 は `390bdedd984c71c6b8120a99f7179269f8c17c4d53a3b00c76c73915eba5412f`。
+- Linux 版の URL は `libtorch-shared-with-deps-2.15.0%2Bcpu.zip`。
+- CUDA 版は `cpu` の部分を `cu128` などに変える。
+- `libtorch/build-version` の版が 2.15.0 でないと、torch-sys の build script が止まる。
 
-# 3. ビルドとテスト（venv の torch を libtorch として使う）
-export LIBTORCH="$(cygpath -w "$PWD/tools/mace/.venv/Lib/site-packages/torch")"
-export PATH="$PWD/tools/mace/.venv/Lib/site-packages/torch/lib:$PATH"   # 実行時に DLL を探すため
+### ビルドと実行
+
+```sh
+# bash (Git Bash)
+export LIBTORCH="$(cygpath -w "$PWD/libtorch-2.15.0-cpu/libtorch")"
+export PATH="$PWD/libtorch-2.15.0-cpu/libtorch/lib:$PATH"   # 実行時に DLL (torch_cpu.dll など) を探すため
 cargo test --release --features mace --test mace_torchscript
 cargo run --release --features mace --example mace_optimize
 ```
 
+```powershell
+# PowerShell
+$env:LIBTORCH = "$PWD\libtorch-2.15.0-cpu\libtorch"
+$env:Path = "$env:LIBTORCH\lib;$env:Path"
+cargo test --release --features mace --test mace_torchscript
+```
+
+- 配布するときは、実行ファイルと同じフォルダに `libtorch/lib/*.dll` を置けば PATH を設定しなくてよい。
+- Linux では、`LD_LIBRARY_PATH` に `libtorch/lib` を入れる。
+- 単体版の代わりに、PyTorch（Python 版）に入っている libtorch も使える。`LIBTORCH` を `site-packages/torch` に向けるか、`LIBTORCH_USE_PYTORCH=1` を指定する。ただしこのリポジトリでは単体版を使う。
+
+### モデルの変換（Python、1 回だけ）
+
+```sh
+cd tools/mace && uv sync --python 3.12 && cd ../..        # torch 2.15.0 CPU、mace-torch、ase
+curl -L -o models/MACE-OFF23_small.model \
+  https://github.com/ACEsuit/mace-off/raw/main/mace_off23/MACE-OFF23_small.model   # ASL に同意したうえで
+tools/mace/.venv/Scripts/python tools/mace/export_torchscript.py \
+  models/MACE-OFF23_small.model models/MACE-OFF23_small.molopt.pt
+```
+
+- 変換した `.molopt.pt` があれば、Python のないマシンでも計算できる。
+- venv の PyTorch は、変換と参照値の生成（`gen_mace_reference.py`）にだけ使う。
 - `.model` ファイルは pickle なので、読み込むと任意のコードを実行しうる。信頼できる配布元のものだけを変換する。
 - 公式の MACE-OFF23_small を静的に調べたところ、参照しているのは mace、e3nn、torch のクラスと、e3nn が生成した `forward` 関数だけだった。
-- tch 0.27 は PyTorch 2.15.0 を前提にしている。版が違うと torch-sys の build script が止まる。
-- Linux では `LIBTORCH_USE_PYTORCH=1` でもよい。この場合は PATH にある `python` の torch を使う。
 
 ## torch-sys を差し替えている理由
 

@@ -12,6 +12,8 @@
 //!   ([`ff::uff`], [`ff::mmff`])
 //! * initial conformers are generated with a port of RDKit's ETKDG
 //!   ([`distgeom`])
+//! * machine-learned potentials ([`ml`]): MACE on libtorch through `tch`
+//!   (cargo feature `mace`)
 //!
 //! Large parts of this crate are ports of the RDKit
 //! (<https://github.com/rdkit/rdkit>), which is distributed under the
@@ -34,6 +36,7 @@ pub mod error;
 pub mod fast;
 pub mod ff;
 pub mod io;
+pub mod ml;
 pub mod optim;
 pub mod perception;
 pub mod smarts;

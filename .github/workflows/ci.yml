@@ -66,8 +66,8 @@ jobs:
       # tests skip; the neighbor-list tests, the build against libtorch and
       # the doc examples run.
       - run: cargo test --features mace --test mace_torchscript --no-fail-fast
-      - run: cargo test --features mace --lib ml::
-      - run: cargo test --features mace --doc ml::
+      - run: cargo test --features mace --lib 'ml::'
+      - run: cargo test --features mace --doc 'ml::'
 
   test:
     name: Test (${{ matrix.os }})

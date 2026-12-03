@@ -14,6 +14,7 @@
 
 use super::params::{MmffVdw, VdwTable};
 use super::{DEG2RAD, DielectricModel, MDYNE_A_TO_KCAL_MOL, RAD2DEG};
+use crate::core::geometry::{cross, dot, norm, sub};
 use crate::ff::Contrib;
 use crate::ff::mmff::typer::is_double_zero;
 use crate::ff::utils::rd_distance as distance;
@@ -21,7 +22,10 @@ use crate::ff::utils::{OutOfPlane, Torsion, shrink_vec};
 use std::ops::Range;
 
 // ---------------------------------------------------------------------------
-// RDKit Point3D arithmetic (component-wise, same operation order)
+// RDKit Point3D arithmetic (component-wise, same operation order; `sub`,
+// `dot`, `cross` and `norm` from `core::geometry` perform the same
+// operations: `Point3D::crossProduct`'s `-a0*b2 + a2*b0` equals
+// `a2*b0 - a0*b2` exactly)
 // ---------------------------------------------------------------------------
 
 type P3 = [f64; 3];
@@ -31,29 +35,8 @@ fn pt(pos: &[f64], i: usize) -> P3 {
     [pos[3 * i], pos[3 * i + 1], pos[3 * i + 2]]
 }
 #[inline]
-fn sub(a: P3, b: P3) -> P3 {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-#[inline]
 fn div(a: P3, s: f64) -> P3 {
     [a[0] / s, a[1] / s, a[2] / s]
-}
-#[inline]
-fn dot(a: P3, b: P3) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-#[inline]
-fn length(a: P3) -> f64 {
-    (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()
-}
-/// `Point3D::crossProduct`
-#[inline]
-fn cross(a: P3, b: P3) -> P3 {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        -a[0] * b[2] + a[2] * b[0],
-        a[0] * b[1] - a[1] * b[0],
-    ]
 }
 #[inline]
 fn clip_to_one(x: f64) -> f64 {
@@ -564,7 +547,7 @@ pub fn calc_oop_chi(i: P3, j: P3, k: P3, l: P3) -> f64 {
 fn oop_chi(u: &[P3; 3]) -> f64 {
     let [rji, rjk, rjl] = *u;
     let mut n = cross(rji, rjk);
-    n = div(n, length(n));
+    n = div(n, norm(n));
     let sin_chi = clip_to_one(dot(n, rjl));
     RAD2DEG * sin_chi.asin()
 }

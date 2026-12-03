@@ -39,6 +39,12 @@ pub fn normalize(a: V3) -> V3 {
 pub fn dist(a: V3, b: V3) -> f64 {
     norm(sub(a, b))
 }
+/// Squared distance.
+#[inline]
+pub fn dist2(a: V3, b: V3) -> f64 {
+    let d = sub(a, b);
+    dot(d, d)
+}
 
 /// Reads point `i` from a flat coordinate array with dimension `dim` (≥3).
 #[inline]

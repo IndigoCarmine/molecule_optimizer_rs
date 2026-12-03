@@ -34,7 +34,7 @@
 use super::conformer::ConformerGenerator;
 use super::{Frame, to_flat, to_points};
 use crate::core::Molecule;
-use crate::core::geometry::{V3, centroid, kabsch};
+use crate::core::geometry::{V3, centroid, dist2, kabsch};
 use crate::distgeom::{EmbedParams, EtkdgGenerator};
 use crate::error::{Error, Result};
 use crate::ff::softcore::{Confinement, SoftCoreBuilder, SoftCoreInner, SoftCoreParams};
@@ -446,11 +446,6 @@ fn random_in_ball(rng: &mut ChaCha8Rng, r: f64) -> V3 {
 
 fn mat_vec(m: &[[f64; 3]; 3], v: V3) -> V3 {
     [0, 1, 2].map(|i| m[i][0] * v[0] + m[i][1] * v[1] + m[i][2] * v[2])
-}
-
-fn dist2(a: V3, b: V3) -> f64 {
-    let d = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-    d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
 }
 
 fn permutations(n: usize) -> Vec<Vec<usize>> {

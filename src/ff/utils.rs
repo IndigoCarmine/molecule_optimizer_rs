@@ -133,6 +133,49 @@ pub fn compute_dihedral_pts(p1: V3, p2: V3, p3_: V3, p4: V3) -> DihedralData {
     Torsion::new(p1, p2, p3_, p4).data()
 }
 
+/// Geometry of the angle i-j-k shared by the angle constraint and custom
+/// angle terms: bond vectors `i - j`, `k - j`, their squared lengths
+/// (clamped to ≥ 1e-5) and the angle (radians).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AngleGeom {
+    pub r0: V3,
+    pub r1: V3,
+    pub l0: f64,
+    pub l1: f64,
+    pub theta: f64,
+}
+
+impl AngleGeom {
+    #[inline]
+    pub(crate) fn new(pos: &[f64], i: usize, j: usize, k: usize) -> AngleGeom {
+        let r0 = sub(p3(pos, i), p3(pos, j));
+        let r1 = sub(p3(pos, k), p3(pos, j));
+        let l0 = dot(r0, r0).max(1e-5);
+        let l1 = dot(r1, r1).max(1e-5);
+        let c = (dot(r0, r1) / (l0 * l1).sqrt()).clamp(-1.0, 1.0);
+        AngleGeom {
+            r0,
+            r1,
+            l0,
+            l1,
+            theta: c.acos(),
+        }
+    }
+
+    /// Adds `de · dθ/dx` (for `de = dE/dθ`) to the gradient of atoms i, j, k.
+    #[inline]
+    pub(crate) fn add_grad(&self, de: f64, [i, j, k]: [usize; 3], grad: &mut [f64]) {
+        let rp = cross(self.r1, self.r0);
+        let pre = de / norm(rp).max(1e-5);
+        let d0 = scale(cross(self.r0, rp), -pre / self.l0);
+        let d2 = scale(cross(self.r1, rp), pre / self.l1);
+        let d1 = scale([d0[0] + d2[0], d0[1] + d2[1], d0[2] + d2[2]], -1.0);
+        add_grad(grad, i, d0);
+        add_grad(grad, j, d1);
+        add_grad(grad, k, d2);
+    }
+}
+
 /// RDKit `isDoubleZero`.
 #[inline]
 pub(crate) fn is_double_zero(x: f64) -> bool {

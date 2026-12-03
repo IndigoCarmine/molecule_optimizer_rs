@@ -32,6 +32,56 @@ impl Molecule {
     }
 }
 
+/// `RingUtils::makeRingNeighborMap` without size limits: rings `i` and `j`
+/// are neighbors if they share an element (atom or bond index).
+pub(crate) fn ring_neighbor_map<R: AsRef<[usize]>>(rings: &[R]) -> Vec<Vec<usize>> {
+    let n = rings.len();
+    let mut map = vec![Vec::new(); n];
+    for i in 0..n {
+        for j in i + 1..n {
+            if rings[i]
+                .as_ref()
+                .iter()
+                .any(|a| rings[j].as_ref().contains(a))
+            {
+                map[i].push(j);
+                map[j].push(i);
+            }
+        }
+    }
+    map
+}
+
+/// `RingUtils::pickFusedRings`: preorder DFS from ring `curr` over the ring
+/// neighbor map (`neighbors(r)` lists the neighbors of ring `r`), appending
+/// every ring reached to `res` and marking it in `done`.
+pub(crate) fn pick_fused_rings<'a>(
+    curr: usize,
+    neighbors: impl Fn(usize) -> &'a [usize],
+    res: &mut Vec<usize>,
+    done: &mut [bool],
+) {
+    done[curr] = true;
+    res.push(curr);
+    let mut stack: Vec<(usize, usize)> = vec![(curr, 0)];
+    while let Some(top) = stack.last_mut() {
+        let (ring, next) = *top;
+        let neighs = neighbors(ring);
+        if next == neighs.len() {
+            stack.pop();
+            continue;
+        }
+        top.1 += 1;
+        let nb = neighs[next];
+        if done[nb] {
+            continue;
+        }
+        done[nb] = true;
+        res.push(nb);
+        stack.push((nb, 0));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

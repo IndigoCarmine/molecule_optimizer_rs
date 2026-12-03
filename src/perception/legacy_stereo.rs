@@ -22,8 +22,10 @@
 //! `detectBondStereochemistry` → `assignStereochemistry(cleanIt=true,
 //! force=true, flagPossibleStereoCenters=true)`.
 
+use crate::core::geometry::{cross, dot, sub};
 use crate::core::{BondDir, BondOrder, BondStereo, ChiralTag, Molecule};
 use crate::perception::rings::RingInfo;
+use crate::perception::stereo::{ZERO_VOLUME_TOL, chiral_tag_from_volume};
 
 /// Most common isotope per atomic number (RDKit periodic table,
 /// `getMostCommonIsotope`), indices 0..=118.
@@ -1029,20 +1031,6 @@ impl<'a> State<'a> {
     }
 }
 
-fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
 /// `isLinearArrangement`.
 fn is_linear_arrangement(v1: [f64; 3], v2: [f64; 3]) -> bool {
     let lsq = dot(v1, v1) * dot(v2, v2);
@@ -1072,7 +1060,6 @@ fn dihedral_angle(p1: [f64; 3], p2: [f64; 3], p3: [f64; 3], p4: [f64; 3]) -> f64
 /// `MolOps::assignChiralTypesFrom3D` (tetrahedral part,
 /// `replaceExistingTags = true`).
 fn chiral_tags_from_3d(mol: &Molecule) -> Vec<ChiralTag> {
-    const ZERO_VOLUME_TOL: f64 = 0.1;
     let mut tags = vec![ChiralTag::Unspecified; mol.num_atoms()];
     for (atom, tag) in tags.iter_mut().enumerate() {
         let nz = nonzero_degree(mol, atom);
@@ -1100,13 +1087,7 @@ fn chiral_tags_from_3d(mol: &Molecule) -> Vec<ChiralTag> {
                 continue;
             }
         }
-        *tag = if vol < -ZERO_VOLUME_TOL {
-            ChiralTag::Cw
-        } else if vol > ZERO_VOLUME_TOL {
-            ChiralTag::Ccw
-        } else {
-            ChiralTag::Unspecified
-        };
+        *tag = chiral_tag_from_volume(vol);
     }
     tags
 }

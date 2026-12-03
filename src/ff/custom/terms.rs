@@ -5,11 +5,11 @@ use super::parse::{self, ExprError};
 use super::program::Program;
 use super::{intern_label, ir::Graph};
 use crate::core::Molecule;
-use crate::core::geometry::{cross, dot, norm, scale, sub};
+use crate::core::geometry::{norm, scale, sub};
 use crate::error::{Error, Result};
 use crate::ff::Contrib;
 use crate::ff::constraints::torsion_grad;
-use crate::ff::utils::{add_grad, compute_dihedral, p3};
+use crate::ff::utils::{AngleGeom, add_grad, compute_dihedral, p3};
 use rayon::prelude::*;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -646,29 +646,6 @@ pub struct CustomBondedContrib {
     hoisted: Vec<f64>,
 }
 
-struct AngleGeom {
-    r0: [f64; 3],
-    r1: [f64; 3],
-    l0: f64,
-    l1: f64,
-    theta: f64,
-}
-
-fn angle_geom(pos: &[f64], i: usize, j: usize, k: usize) -> AngleGeom {
-    let r0 = sub(p3(pos, i), p3(pos, j));
-    let r1 = sub(p3(pos, k), p3(pos, j));
-    let l0 = dot(r0, r0).max(1e-5);
-    let l1 = dot(r1, r1).max(1e-5);
-    let c = (dot(r0, r1) / (l0 * l1).sqrt()).clamp(-1.0, 1.0);
-    AngleGeom {
-        r0,
-        r1,
-        l0,
-        l1,
-        theta: c.acos(),
-    }
-}
-
 impl CustomBondedContrib {
     pub fn kind(&self) -> BondedKind {
         self.kind
@@ -682,7 +659,7 @@ impl CustomBondedContrib {
     fn set_geom(&self, pos: &[f64], a: &[usize], regs: &mut [f64]) {
         match self.kind {
             BondedKind::Bond => regs[0] = norm(sub(p3(pos, a[0]), p3(pos, a[1]))),
-            BondedKind::Angle => regs[0] = angle_geom(pos, a[0], a[1], a[2]).theta,
+            BondedKind::Angle => regs[0] = AngleGeom::new(pos, a[0], a[1], a[2]).theta,
             BondedKind::Torsion => regs[0] = compute_dihedral(pos, a[0], a[1], a[2], a[3]).dihedral,
             BondedKind::External => regs[..3].copy_from_slice(&p3(pos, a[0])),
         }
@@ -734,15 +711,7 @@ impl Contrib for CustomBondedContrib {
                     add_grad(grad, a[1], scale(g, -1.0));
                 }
                 BondedKind::Angle => {
-                    let ag = angle_geom(pos, a[0], a[1], a[2]);
-                    let rp = cross(ag.r1, ag.r0);
-                    let pre = de / norm(rp).max(1e-5);
-                    let d0 = scale(cross(ag.r0, rp), -pre / ag.l0);
-                    let d2 = scale(cross(ag.r1, rp), pre / ag.l1);
-                    let d1 = scale([d0[0] + d2[0], d0[1] + d2[1], d0[2] + d2[2]], -1.0);
-                    add_grad(grad, a[0], d0);
-                    add_grad(grad, a[1], d1);
-                    add_grad(grad, a[2], d2);
+                    AngleGeom::new(pos, a[0], a[1], a[2]).add_grad(de, [a[0], a[1], a[2]], grad);
                 }
                 BondedKind::Torsion => {
                     let idx = [a[0], a[1], a[2], a[3]];

@@ -3,7 +3,21 @@
 use crate::core::geometry::{cross, dot, sub};
 use crate::core::{BondDir, BondOrder, BondStereo, ChiralTag, Molecule};
 
-const ZERO_VOLUME_TOL: f64 = 0.1;
+/// Chiral volumes with `|V|` at or below this are treated as planar (RDKit
+/// `assignChiralTypesFrom3D`).
+pub(crate) const ZERO_VOLUME_TOL: f64 = 0.1;
+
+/// Chiral tag for the signed volume `V = v1·(v2×v3)` of the neighbor
+/// vectors: `V < 0` → CW, `V > 0` → CCW, near zero (or NaN) → unspecified.
+pub(crate) fn chiral_tag_from_volume(vol: f64) -> ChiralTag {
+    if vol < -ZERO_VOLUME_TOL {
+        ChiralTag::Cw
+    } else if vol > ZERO_VOLUME_TOL {
+        ChiralTag::Ccw
+    } else {
+        ChiralTag::Unspecified
+    }
+}
 
 /// Sets tetrahedral chiral tags from the coordinates for every atom with
 /// three or four neighbors that is sp3-like (degree 4, or degree 3 for
@@ -40,13 +54,7 @@ pub fn assign_chiral_tags_from_3d(mol: &mut Molecule) {
             let v4 = sub(mol.pos(nbrs[3]), p0);
             vol = -dot(v1, cross(v2, v4));
         }
-        mol.atom_mut(i).chiral_tag = if vol < -ZERO_VOLUME_TOL {
-            ChiralTag::Cw
-        } else if vol > ZERO_VOLUME_TOL {
-            ChiralTag::Ccw
-        } else {
-            ChiralTag::Unspecified
-        };
+        mol.atom_mut(i).chiral_tag = chiral_tag_from_volume(vol);
     }
 }
 

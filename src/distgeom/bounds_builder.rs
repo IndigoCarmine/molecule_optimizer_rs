@@ -1340,19 +1340,7 @@ fn set_lower_bound_vdw(cx: &Ctx, mmat: &mut BoundsMatrix, dmat: &[f64]) {
 /// Topological distance matrix as doubles (RDKit `MolOps::getDistanceMat`,
 /// disconnected pairs get 1e8).
 pub fn distance_matrix(mol: &Molecule) -> Vec<f64> {
-    let n = mol.num_atoms();
-    let td = mol.topological_distances();
-    let mut out = vec![0.0; n * n];
-    for i in 0..n {
-        for j in 0..n {
-            out[i * n + j] = if td[i][j] == usize::MAX {
-                1e8
-            } else {
-                td[i][j] as f64
-            };
-        }
-    }
-    out
+    mol.topological_distance_matrix()
 }
 
 fn ring_info(mol: &Molecule) -> std::borrow::Cow<'_, RingInfo> {

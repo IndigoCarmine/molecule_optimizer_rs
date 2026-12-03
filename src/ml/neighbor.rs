@@ -11,6 +11,7 @@
 //! depend on the binning.
 
 use crate::core::cell::UnitCell;
+use crate::core::geometry::dist2;
 
 type V3 = [f64; 3];
 
@@ -90,11 +91,6 @@ pub fn neighbor_list(pos: &[f64], cutoff: f64, cell: Option<&UnitCell>) -> Neigh
     }
     nl.sort();
     nl
-}
-
-fn dist2(a: V3, b: V3) -> f64 {
-    let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-    d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
 }
 
 /// Non-periodic binning into cubes of edge `cutoff`.

@@ -165,7 +165,10 @@ impl MaceModel {
 
     /// `Σ E0` (eV) of the atoms given by `node_index`.
     pub fn reference_energy(&self, node_index: &[i64]) -> f64 {
-        node_index.iter().map(|&k| self.inner.atomic_energies[k as usize]).sum()
+        node_index
+            .iter()
+            .map(|&k| self.inner.atomic_energies[k as usize])
+            .sum()
     }
 
     /// Index of each atom in [`MaceModel::atomic_numbers`]; error for an
@@ -196,38 +199,56 @@ impl MaceModel {
     ) -> Result<MacePrediction> {
         let n = node_index.len();
         if pos.len() != 3 * n {
-            return Err(Error::InvalidArgument(format!("{} coordinates for {n} atoms", pos.len())));
+            return Err(Error::InvalidArgument(format!(
+                "{} coordinates for {n} atoms",
+                pos.len()
+            )));
         }
         let nl = neighbor_list(pos, self.inner.r_max, cell);
         let (kind, device) = (self.inner.kind, self.inner.device);
         let ne = nl.len() as i64;
-        let positions = Tensor::from_slice(pos).view([n as i64, 3]).to_kind(kind).to_device(device);
+        let positions = Tensor::from_slice(pos)
+            .view([n as i64, 3])
+            .to_kind(kind)
+            .to_device(device);
         let node = Tensor::from_slice(node_index).to_device(device);
         let mut edges: Vec<i64> = Vec::with_capacity(2 * nl.len());
         edges.extend(nl.senders.iter().map(|&s| s as i64));
         edges.extend(nl.receivers.iter().map(|&r| r as i64));
         let edge_index = Tensor::from_slice(&edges).view([2, ne]).to_device(device);
         let shifts_flat: Vec<f64> = nl.shifts.iter().flatten().copied().collect();
-        let shifts = Tensor::from_slice(&shifts_flat).view([ne, 3]).to_kind(kind).to_device(device);
+        let shifts = Tensor::from_slice(&shifts_flat)
+            .view([ne, 3])
+            .to_kind(kind)
+            .to_device(device);
         let cell_flat: Vec<f64> = match cell {
             Some(c) => c.vectors().iter().flatten().copied().collect(),
             None => vec![0.0; 9],
         };
-        let cell_t = Tensor::from_slice(&cell_flat).view([3, 3]).to_kind(kind).to_device(device);
+        let cell_t = Tensor::from_slice(&cell_flat)
+            .view([3, 3])
+            .to_kind(kind)
+            .to_device(device);
         let run = || match &self.inner.backend {
-            Backend::TorchScript(ts) => ts.run(&positions, &node, &edge_index, &shifts, &cell_t, forces),
+            Backend::TorchScript(ts) => {
+                ts.run(&positions, &node, &edge_index, &shifts, &cell_t, forces)
+            }
         };
         let (e, f) = if forces { run()? } else { tch::no_grad(run)? };
         let energy_ev = f64::try_from(e.to_kind(Kind::Double).to_device(Device::Cpu))
             .map_err(torch_err("MACE energy"))?;
         let forces_ev_per_a = if forces {
-            let flat = Vec::<f64>::try_from(f.to_kind(Kind::Double).to_device(Device::Cpu).reshape([-1]))
-                .map_err(torch_err("MACE forces"))?;
+            let flat =
+                Vec::<f64>::try_from(f.to_kind(Kind::Double).to_device(Device::Cpu).reshape([-1]))
+                    .map_err(torch_err("MACE forces"))?;
             Some(flat.as_chunks::<3>().0.to_vec())
         } else {
             None
         };
-        Ok(MacePrediction { energy_ev, forces_ev_per_a })
+        Ok(MacePrediction {
+            energy_ev,
+            forces_ev_per_a,
+        })
     }
 }
 
@@ -258,7 +279,12 @@ impl ForceFieldBuilder for MaceBuilder {
         if mol.coords.len() != mol.num_atoms() {
             return Err(Error::InvalidArgument("molecule has no coordinates".into()));
         }
-        if let Some((i, a)) = mol.atoms().iter().enumerate().find(|(_, a)| a.total_hidden_hs() > 0) {
+        if let Some((i, a)) = mol
+            .atoms()
+            .iter()
+            .enumerate()
+            .find(|(_, a)| a.total_hidden_hs() > 0)
+        {
             return Err(Error::ForceField(format!(
                 "MACE needs explicit hydrogens: atom {i} ({}) carries {} hydrogen(s) not stored as atoms",
                 a.symbol(),
@@ -268,7 +294,11 @@ impl ForceFieldBuilder for MaceBuilder {
         let z: Vec<u8> = mol.atoms().iter().map(|a| a.atomic_num).collect();
         let node_index = self.model.node_indices(&z)?;
         let mut ff = ContribForceField::new(mol.num_atoms(), 3);
-        ff.add_contrib(Box::new(MaceContrib::new(self.model.clone(), node_index, mol.cell)));
+        ff.add_contrib(Box::new(MaceContrib::new(
+            self.model.clone(),
+            node_index,
+            mol.cell,
+        )));
         ff.add_constraints(&mol.coords, constraints);
         Ok(ff)
     }

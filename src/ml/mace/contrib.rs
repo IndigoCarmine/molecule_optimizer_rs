@@ -22,7 +22,12 @@ pub struct MaceContrib {
 impl MaceContrib {
     pub fn new(model: MaceModel, node_index: Vec<i64>, cell: Option<UnitCell>) -> Self {
         let reference_ev = model.reference_energy(&node_index);
-        MaceContrib { model, node_index, cell, reference_ev }
+        MaceContrib {
+            model,
+            node_index,
+            cell,
+            reference_ev,
+        }
     }
 
     fn eval(&self, pos: &[f64], forces: bool) -> super::MacePrediction {

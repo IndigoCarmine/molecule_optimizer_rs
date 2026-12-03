@@ -6,8 +6,10 @@
 //! `tests/data/mace/mace_off23_small.json` (`tools/mace/gen_mace_reference.py`).
 #![cfg(feature = "mace")]
 
-use molecule_optimizer_rs::calc::{self, ConformerSearchOptions, OptimizeOptions, ScanCoordinate, ScanOptions};
 use molecule_optimizer_rs::calc::conformer::RandomTorsionGenerator;
+use molecule_optimizer_rs::calc::{
+    self, ConformerSearchOptions, OptimizeOptions, ScanCoordinate, ScanOptions,
+};
 use molecule_optimizer_rs::ff::{ForceField, ForceFieldBuilder};
 use molecule_optimizer_rs::io::read_molfile;
 use molecule_optimizer_rs::ml::mace::{EV_TO_KCAL_PER_MOL, MaceBuilder, MaceModel, MaceOptions};
@@ -53,7 +55,8 @@ struct RefMol {
 }
 
 fn reference() -> Vec<RefMol> {
-    let text = std::fs::read_to_string(root().join("tests/data/mace/mace_off23_small.json")).unwrap();
+    let text =
+        std::fs::read_to_string(root().join("tests/data/mace/mace_off23_small.json")).unwrap();
     let v: serde_json::Value = serde_json::from_str(&text).unwrap();
     v["molecules"]
         .as_array()
@@ -64,7 +67,12 @@ fn reference() -> Vec<RefMol> {
             let z = m["atomic_numbers"].as_array().unwrap();
             let pos = m["positions"].as_array().unwrap();
             for (z, p) in z.iter().zip(pos) {
-                let p: Vec<f64> = p.as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+                let p: Vec<f64> = p
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|x| x.as_f64().unwrap())
+                    .collect();
                 mol.add_atom(Atom::new(z.as_u64().unwrap() as u8), [p[0], p[1], p[2]]);
             }
             let forces = m["forces_ev_per_a"]
@@ -72,7 +80,12 @@ fn reference() -> Vec<RefMol> {
                 .unwrap()
                 .iter()
                 .map(|f| {
-                    let f: Vec<f64> = f.as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+                    let f: Vec<f64> = f
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|x| x.as_f64().unwrap())
+                        .collect();
                     [f[0], f[1], f[2]]
                 })
                 .collect();
@@ -87,7 +100,8 @@ fn reference() -> Vec<RefMol> {
 }
 
 fn butane() -> Molecule {
-    read_molfile(&std::fs::read_to_string(root().join("examples/data/butane.mol")).unwrap()).unwrap()
+    read_molfile(&std::fs::read_to_string(root().join("examples/data/butane.mol")).unwrap())
+        .unwrap()
 }
 
 #[test]
@@ -110,7 +124,13 @@ fn matches_mace_calculator() {
         let p = m.predict(&idx, &r.mol.flat_coords(), None, true).unwrap();
         let de = (p.energy_ev - r.energy_ev).abs();
         worst_e = worst_e.max(de);
-        assert!(de < 1e-6, "{}: E {} vs {}", r.name, p.energy_ev, r.energy_ev);
+        assert!(
+            de < 1e-6,
+            "{}: E {} vs {}",
+            r.name,
+            p.energy_ev,
+            r.energy_ev
+        );
         for (a, (f, g)) in p.forces_ev_per_a.unwrap().iter().zip(&r.forces).enumerate() {
             for k in 0..3 {
                 let d = (f[k] - g[k]).abs();
@@ -119,10 +139,16 @@ fn matches_mace_calculator() {
             }
         }
         // energy-only path gives the same energy
-        let e0 = m.predict(&idx, &r.mol.flat_coords(), None, false).unwrap().energy_ev;
+        let e0 = m
+            .predict(&idx, &r.mol.flat_coords(), None, false)
+            .unwrap()
+            .energy_ev;
         assert!((e0 - p.energy_ev).abs() < 1e-9);
     }
-    eprintln!("max |dE| = {worst_e:.2e} eV, max |dF| = {worst_f:.2e} eV/A over {} molecules", refs.len());
+    eprintln!(
+        "max |dE| = {worst_e:.2e} eV, max |dF| = {worst_f:.2e} eV/A over {} molecules",
+        refs.len()
+    );
 }
 
 #[test]
@@ -134,7 +160,9 @@ fn force_field_units_and_breakdown() {
     let e0 = m.reference_energy(&m.node_indices(&z).unwrap());
     assert!((res.total - (r.energy_ev - e0) * EV_TO_KCAL_PER_MOL).abs() < 1e-6);
     // the reference energies are the model's isolated-atom energies
-    let h = m.predict(&m.node_indices(&[1]).unwrap(), &[0.0; 3], None, false).unwrap();
+    let h = m
+        .predict(&m.node_indices(&[1]).unwrap(), &[0.0; 3], None, false)
+        .unwrap();
     assert!((h.energy_ev - m.atomic_energies()[0]).abs() < 1e-9);
     assert_eq!(res.breakdown.len(), 1);
     assert_eq!(res.breakdown[0].0, "MACE");
@@ -161,7 +189,11 @@ fn gradient_matches_finite_differences() {
         p[i] -= 2.0 * h;
         let em = ff.energy(&p);
         let fd = (ep - em) / (2.0 * h);
-        assert!((fd - grad[i]).abs() < 1e-4 * (1.0 + grad[i].abs()), "coord {i}: fd {fd} vs {}", grad[i]);
+        assert!(
+            (fd - grad[i]).abs() < 1e-4 * (1.0 + grad[i].abs()),
+            "coord {i}: fd {fd} vs {}",
+            grad[i]
+        );
     }
 }
 
@@ -177,7 +209,13 @@ fn invariant_under_rotation_and_translation() {
         .as_chunks::<3>()
         .0
         .iter()
-        .flat_map(|p| [c * p[0] - s * p[1] + 3.0, s * p[0] + c * p[1] - 1.5, p[2] + 10.0])
+        .flat_map(|p| {
+            [
+                c * p[0] - s * p[1] + 3.0,
+                s * p[0] + c * p[1] - 1.5,
+                p[2] + 10.0,
+            ]
+        })
         .collect();
     assert!((ff.energy(&moved) - e).abs() < 1e-6);
 }
@@ -228,13 +266,24 @@ fn relaxed_dihedral_scan() {
     let m = model_or_skip!();
     let mol = butane();
     let opts = ScanOptions {
-        coordinates: vec![ScanCoordinate::Dihedral { i: 0, j: 1, k: 2, l: 3, values: vec![60.0, 180.0] }],
+        coordinates: vec![ScanCoordinate::Dihedral {
+            i: 0,
+            j: 1,
+            k: 2,
+            l: 3,
+            values: vec![60.0, 180.0],
+        }],
         ..Default::default()
     };
     let res = calc::scan::scan(&mol, &MaceBuilder::new(m.clone()), &opts).unwrap();
     for p in &res.points {
         let d = (p.achieved[0] - p.values[0] + 540.0).rem_euclid(360.0) - 180.0;
-        assert!(d.abs() < 0.5, "achieved {:?} for {:?}", p.achieved, p.values);
+        assert!(
+            d.abs() < 0.5,
+            "achieved {:?} for {:?}",
+            p.achieved,
+            p.values
+        );
     }
     let dg = res.points[0].energy - res.points[1].energy;
     eprintln!("MACE-OFF23 small butane gauche - anti = {dg:.3} kcal/mol");
@@ -259,7 +308,11 @@ fn conformer_search_runs_in_parallel() {
 fn dihedral(a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3]) -> f64 {
     let sub = |x: [f64; 3], y: [f64; 3]| [x[0] - y[0], x[1] - y[1], x[2] - y[2]];
     let cross = |x: [f64; 3], y: [f64; 3]| {
-        [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]]
+        [
+            x[1] * y[2] - x[2] * y[1],
+            x[2] * y[0] - x[0] * y[2],
+            x[0] * y[1] - x[1] * y[0],
+        ]
     };
     let dot = |x: [f64; 3], y: [f64; 3]| x[0] * y[0] + x[1] * y[1] + x[2] * y[2];
     let (b1, b2, b3) = (sub(b, a), sub(c, b), sub(d, c));
@@ -278,6 +331,12 @@ fn rejects_unknown_elements_and_hidden_hydrogens() {
     na.add_atom(Atom::new(17), [2.4, 0.0, 0.0]);
     assert!(builder.build_dyn(&na, &[]).is_err());
     let mut methane = Molecule::new();
-    methane.add_atom(Atom { implicit_hs: 4, ..Atom::new(6) }, [0.0; 3]);
+    methane.add_atom(
+        Atom {
+            implicit_hs: 4,
+            ..Atom::new(6)
+        },
+        [0.0; 3],
+    );
     assert!(builder.build_dyn(&methane, &[]).is_err());
 }

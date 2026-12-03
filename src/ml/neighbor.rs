@@ -63,8 +63,14 @@ const ALL_PAIRS_MAX: usize = 64;
 /// Builds the neighbor list of the flat coordinates `pos` (`[x0,y0,z0,...]`,
 /// Å). With `cell`, positions need not be wrapped into the cell.
 pub fn neighbor_list(pos: &[f64], cutoff: f64, cell: Option<&UnitCell>) -> NeighborList {
-    assert!(pos.len().is_multiple_of(3), "pos must hold 3 coordinates per atom");
-    assert!(cutoff > 0.0 && cutoff.is_finite(), "cutoff must be positive");
+    assert!(
+        pos.len().is_multiple_of(3),
+        "pos must hold 3 coordinates per atom"
+    );
+    assert!(
+        cutoff > 0.0 && cutoff.is_finite(),
+        "cutoff must be positive"
+    );
     let n = pos.len() / 3;
     let p = |i: usize| [pos[3 * i], pos[3 * i + 1], pos[3 * i + 2]];
     let mut nl = NeighborList::default();
@@ -103,7 +109,8 @@ fn cell_list(n: usize, p: &dyn Fn(usize) -> V3, cutoff: f64, nl: &mut NeighborLi
             hi[k] = hi[k].max(r[k]);
         }
     }
-    let dims: [usize; 3] = std::array::from_fn(|k| (((hi[k] - lo[k]) / cutoff).floor() as usize + 1).max(1));
+    let dims: [usize; 3] =
+        std::array::from_fn(|k| (((hi[k] - lo[k]) / cutoff).floor() as usize + 1).max(1));
     let bin_of = |r: V3| -> [usize; 3] {
         std::array::from_fn(|k| (((r[k] - lo[k]) / cutoff).floor() as usize).min(dims[k] - 1))
     };
@@ -138,13 +145,21 @@ fn cell_list(n: usize, p: &dyn Fn(usize) -> V3, cutoff: f64, nl: &mut NeighborLi
 /// searched between wrapped positions over images `m` with
 /// `|m_k| <= ceil(cutoff / width_k)`, and the shift reported for the raw
 /// positions is `(m + o_sender - o_receiver)·cell`.
-fn periodic(n: usize, p: &dyn Fn(usize) -> V3, cutoff: f64, cell: &UnitCell, nl: &mut NeighborList) {
+fn periodic(
+    n: usize,
+    p: &dyn Fn(usize) -> V3,
+    cutoff: f64,
+    cell: &UnitCell,
+    nl: &mut NeighborList,
+) {
     let rc2 = cutoff * cutoff;
     let v = cell.vectors();
     let widths = cell.perpendicular_widths();
     let m_max: [i32; 3] = std::array::from_fn(|k| (cutoff / widths[k]).ceil() as i32);
     let lattice = |m: [i32; 3]| -> V3 {
-        std::array::from_fn(|c| m[0] as f64 * v[0][c] + m[1] as f64 * v[1][c] + m[2] as f64 * v[2][c])
+        std::array::from_fn(|c| {
+            m[0] as f64 * v[0][c] + m[1] as f64 * v[1][c] + m[2] as f64 * v[2][c]
+        })
     };
     let mut wrapped = Vec::with_capacity(n);
     let mut offsets = Vec::with_capacity(n);
@@ -170,7 +185,8 @@ fn periodic(n: usize, p: &dyn Fn(usize) -> V3, cutoff: f64, cell: &UnitCell, nl:
                         let r = [wj[0] + t[0], wj[1] + t[1], wj[2] + t[2]];
                         if dist2(wi, r) < rc2 {
                             // p(j) - p(i) + shift == r - wi  <=>  shift = (m - o_j + o_i)·cell
-                            let u: [i32; 3] = std::array::from_fn(|k| m[k] - offsets[j][k] + offsets[i][k]);
+                            let u: [i32; 3] =
+                                std::array::from_fn(|k| m[k] - offsets[j][k] + offsets[i][k]);
                             nl.push(i, j, lattice(u), u);
                         }
                     }
@@ -188,7 +204,9 @@ mod tests {
 
     fn random_pos(n: usize, box_len: f64, seed: u64) -> Vec<f64> {
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
-        (0..3 * n).map(|_| rng.gen_range(0.0..1.0) * box_len - 0.3 * box_len).collect()
+        (0..3 * n)
+            .map(|_| rng.gen_range(0.0..1.0) * box_len - 0.3 * box_len)
+            .collect()
     }
 
     fn brute(pos: &[f64], rc: f64, cell: Option<&UnitCell>, m: i32) -> NeighborList {
@@ -210,7 +228,8 @@ mod tests {
                                 }),
                                 None => [0.0; 3],
                             };
-                            let d: V3 = std::array::from_fn(|k| pos[3 * j + k] - pos[3 * i + k] + s[k]);
+                            let d: V3 =
+                                std::array::from_fn(|k| pos[3 * j + k] - pos[3 * i + k] + s[k]);
                             if d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < rc * rc {
                                 nl.push(i, j, s, [a, b, c]);
                             }
@@ -252,8 +271,12 @@ mod tests {
     fn edges_are_symmetric() {
         let pos = random_pos(120, 12.0, 3);
         let nl = neighbor_list(&pos, 5.0, None);
-        let set: std::collections::HashSet<(usize, usize)> =
-            nl.senders.iter().copied().zip(nl.receivers.iter().copied()).collect();
+        let set: std::collections::HashSet<(usize, usize)> = nl
+            .senders
+            .iter()
+            .copied()
+            .zip(nl.receivers.iter().copied())
+            .collect();
         for (&i, &j) in nl.senders.iter().zip(&nl.receivers) {
             assert!(set.contains(&(j, i)));
         }

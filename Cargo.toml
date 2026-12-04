@@ -57,6 +57,10 @@ name = "set"
 harness = false
 
 [[bench]]
+name = "collider"
+harness = false
+
+[[bench]]
 name = "gpu"
 harness = false
 required-features = ["gpu"]

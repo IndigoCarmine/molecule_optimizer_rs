@@ -4,9 +4,11 @@
 //! (BSD-3-Clause, Copyright (C) 2004-2008 Greg Landrum and Rational
 //! Discovery LLC), including the gradient scaling performed by RDKit's
 //! `ForceField::minimize`. An L-BFGS variant using the same line search is
-//! provided for large systems.
+//! provided for large systems. [`fire`] is a damped-dynamics minimizer
+//! (one gradient per step, no line search) for very large systems.
 
 pub mod bfgs;
+pub mod fire;
 
 use crate::ff::ForceField;
 use std::ops::ControlFlow;
@@ -20,6 +22,10 @@ pub enum Algorithm {
     Bfgs,
     /// Limited-memory BFGS with the given history size.
     Lbfgs(usize),
+    /// FIRE ([`fire`]) with [`fire::FireOptions`] defaults, except that
+    /// `max_iters` is the number of FIRE steps and `force_tol` the largest
+    /// per-atom force norm (RDKit gradient scaling does not apply).
+    Fire,
 }
 
 /// Coordinates (dimension) above which `Auto` switches to L-BFGS.
@@ -167,6 +173,14 @@ pub fn minimize_with(
     let mut res = match alg {
         Algorithm::Lbfgs(m) => {
             bfgs::minimize_lbfgs_impl(ff, pos, opts, m.max(1), endless, observer)
+        }
+        Algorithm::Fire => {
+            let fo = fire::FireOptions {
+                max_iters: opts.max_iters,
+                force_tol: opts.force_tol,
+                ..fire::FireOptions::default()
+            };
+            fire::fire_impl(ff, pos, &fo, endless, observer)
         }
         _ => bfgs::minimize_bfgs_impl(ff, pos, opts, endless, observer),
     };

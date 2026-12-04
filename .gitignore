@@ -1,2 +1,5 @@
 /target
 /.claude/
+/tools/mace/.venv/
+/models/
+/libtorch-2.15.0-cpu/

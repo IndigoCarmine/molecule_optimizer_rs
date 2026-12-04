@@ -24,8 +24,50 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
       # The optional wgpu backend, its integration tests and its bench only
-      # compile with the `gpu` feature.
-      - run: cargo clippy --all-targets --all-features -- -D warnings
+      # compile with the `gpu` feature. (`mace` needs libtorch: see the
+      # `mace` job.)
+      - run: cargo clippy --all-targets --features gpu -- -D warnings
+
+  mace:
+    name: MACE feature (libtorch)
+    runs-on: ubuntu-24.04
+    env:
+      # tch 0.27 requires exactly this libtorch version.
+      LIBTORCH_VERSION: 2.15.0
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Cache libtorch
+        id: libtorch-cache
+        uses: actions/cache@v4
+        with:
+          path: libtorch
+          key: libtorch-${{ env.LIBTORCH_VERSION }}-cpu-linux
+      - name: Download libtorch
+        if: steps.libtorch-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -sSfL -o libtorch.zip \
+            "https://download.pytorch.org/libtorch/cpu/libtorch-shared-with-deps-${LIBTORCH_VERSION}%2Bcpu.zip"
+          unzip -q libtorch.zip
+          rm libtorch.zip
+          cat libtorch/build-version
+      - name: Use libtorch
+        run: |
+          echo "LIBTORCH=$PWD/libtorch" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$PWD/libtorch/lib" >> "$GITHUB_ENV"
+
+      - run: cargo clippy --all-targets --features mace -- -D warnings
+      # No model weights in CI (MACE-OFF is not redistributable): the model
+      # tests skip; the neighbor-list tests, the build against libtorch and
+      # the doc examples run.
+      - run: cargo test --features mace --test mace_torchscript --no-fail-fast
+      - run: cargo test --features mace --lib 'ml::'
+      - run: cargo test --features mace --doc 'ml::'
 
   test:
     name: Test (${{ matrix.os }})

@@ -12,6 +12,10 @@
 //!   ([`ff::uff`], [`ff::mmff`])
 //! * initial conformers are generated with a port of RDKit's ETKDG
 //!   ([`distgeom`])
+//! * a collider model for fast clash removal in very large systems
+//!   (soft-sphere repulsion and distance springs, [`collider`])
+//! * machine-learned potentials ([`ml`]): MACE on libtorch through `tch`
+//!   (cargo feature `mace`)
 //!
 //! Large parts of this crate are ports of the RDKit
 //! (<https://github.com/rdkit/rdkit>), which is distributed under the
@@ -27,6 +31,7 @@
 )]
 
 pub mod calc;
+pub mod collider;
 pub mod core;
 pub mod depict;
 pub mod distgeom;
@@ -34,6 +39,7 @@ pub mod error;
 pub mod fast;
 pub mod ff;
 pub mod io;
+pub mod ml;
 pub mod optim;
 pub mod perception;
 pub mod smarts;

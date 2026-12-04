@@ -155,11 +155,20 @@ fn main() {
         use molecule_optimizer_rs::fast::{FastBuilder, FastOptions};
         let mut o = OptimizeOptions::default();
         o.minimize.max_iters = 2000;
-        for (name, fo) in [("exact", FastOptions::exact()), ("approx", FastOptions::approximate())] {
+        for (name, fo) in [
+            ("exact", FastOptions::exact()),
+            ("approx", FastOptions::approximate()),
+        ] {
             let b = FastBuilder::new(MmffBuilder::default(), fo);
             let t = Instant::now();
             let r = calc::optimize::optimize(&mol, &b, &o).unwrap();
-            println!("fast {name}: {:?} it={} E={:.4} {:?}", t.elapsed(), r.iterations, r.energy, r.status);
+            println!(
+                "fast {name}: {:?} it={} E={:.4} {:?}",
+                t.elapsed(),
+                r.iterations,
+                r.energy,
+                r.status
+            );
         }
     }
     if stage == "asm" || stage == "asmdirect" {

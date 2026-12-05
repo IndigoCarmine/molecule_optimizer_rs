@@ -186,8 +186,11 @@ pub(crate) fn add_mmff_terms(
         ff.add_contrib(Box::new(tors));
     }
 
-    // non-bonded
-    {
+    // non-bonded. A negative threshold rejects every pair (`dist > thresh`
+    // with `dist ≥ 0`): skip the all-pairs loop, which is O(N²) whatever the
+    // threshold. The fast path builds its templates with `-∞` and selects
+    // its pairs per geometry.
+    if opts.nonbonded_thresh >= 0.0 || opts.nonbonded_thresh.is_nan() {
         // RDKit `buildNeighborMatrix`, one row at a time
         let mut rel = BondDistances::new(n, 3);
         let mut frag = vec![0usize; n];

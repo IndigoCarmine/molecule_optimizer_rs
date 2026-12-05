@@ -222,6 +222,13 @@ fn add_nonbonded(
     ignore_interfrag: bool,
     out: &mut Vec<VdwContrib>,
 ) {
+    // `dist < vdw_thresh · x_ij` (x_ij > 0) never holds for a threshold that
+    // is not positive: skip the all-pairs loop, which is O(N²) whatever the
+    // threshold (3.5·10⁹ pairs and seconds for 84k atoms). The fast path
+    // builds its templates with 0 and selects its pairs per geometry.
+    if vdw_thresh <= 0.0 || vdw_thresh.is_nan() {
+        return;
+    }
     let n = mol.num_atoms();
     let mut frag = vec![0usize; n];
     if ignore_interfrag {

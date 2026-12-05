@@ -199,8 +199,11 @@ def rdkit_run(kind, mol, max_iters):
     for i in range(work.GetNumAtoms()):
         conf.SetAtomPosition(i, (pos[3 * i], pos[3 * i + 1], pos[3 * i + 2]))
     opt = roundtrip(work)
-    opt_copy = Chem.Mol(opt)  # must outlive the force field built on it
-    e_opt = rdkit_ff(kind, opt_copy).CalcEnergy()
+    opt_copy = Chem.Mol(opt) if opt is not None else None  # must outlive the force field built on it
+    ff_opt = rdkit_ff(kind, opt_copy) if opt_copy is not None else None
+    if ff_opt is None:  # the optimized structure no longer types after the molblock round trip
+        return "opt_retype_failed"
+    e_opt = ff_opt.CalcEnergy()
     return {"e0": e0, "e_min": e_min, "converged": res == 0, "opt": opt, "e_opt": e_opt}
 
 
@@ -218,9 +221,15 @@ def prepare(task):
         return smi, None, {}, counts
     rd = {}
     for kind in kinds_ff:
-        r = rdkit_run(kind, mh, max_iters)
+        try:
+            r = rdkit_run(kind, mh, max_iters)
+        except Exception as e:
+            print(f"RDKit error ({kind}) for {smi}: {e!r}", file=sys.stderr, flush=True)
+            r = "error"
         if r is None:
             counts[f"rdkit_no_params_{kind}"] += 1
+        elif isinstance(r, str):
+            counts[f"rdkit_{r}_{kind}"] += 1
         else:
             rd[kind] = r
     return smi, mh, rd, counts

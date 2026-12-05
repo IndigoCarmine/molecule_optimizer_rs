@@ -6,9 +6,12 @@ use super::engine::{Engine, SysRef};
 use crate::core::Molecule;
 use crate::error::Result;
 use crate::fast::ApproxOptions;
-use crate::fast::approx::{ApproxNonbonded, PairListStats, build_approx_nonbonded};
+use crate::fast::approx::params::NbParams;
+use crate::fast::approx::{
+    ApproxNonbonded, PairListStats, build_approx_nonbonded, build_approx_nonbonded_with,
+};
 use crate::fast::backend::{NonbondedBackend, NonbondedEnergy};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// GPU nonbonded backend (approximate mode, `f32` kernels).
 ///
@@ -42,6 +45,21 @@ pub fn build_gpu_nonbonded(
     ctx: &GpuContext,
 ) -> Result<WgpuNonbonded> {
     let cpu = build_approx_nonbonded(mol, inner_builder, opts, true)?;
+    wrap(cpu, ctx)
+}
+
+/// [`build_gpu_nonbonded`] with the parameters already extracted.
+pub(crate) fn build_gpu_nonbonded_with(
+    mol: &Molecule,
+    params: Arc<NbParams>,
+    opts: &ApproxOptions,
+    ctx: &GpuContext,
+) -> Result<WgpuNonbonded> {
+    let cpu = build_approx_nonbonded_with(mol, params, opts, true)?;
+    wrap(cpu, ctx)
+}
+
+fn wrap(cpu: ApproxNonbonded, ctx: &GpuContext) -> Result<WgpuNonbonded> {
     let engine = Engine::new(ctx, &[&cpu], true)?;
     Ok(WgpuNonbonded {
         cpu,

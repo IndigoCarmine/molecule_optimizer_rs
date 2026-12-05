@@ -8,6 +8,7 @@
 //! categories first appear is recorded so that energy breakdowns report the
 //! same labels in the same order as the wrapped force field.
 
+use super::approx::params::{self as approx_params, NbParams};
 use super::bonded::{Bonded, TableKind};
 use super::exact::{NbTemplate, PairCollector};
 use crate::core::{Hybridization, Molecule};
@@ -306,6 +307,17 @@ pub fn is_cacheable_builder(inner: &dyn Any) -> bool {
 /// otherwise: UFF trigonal-bipyramidal centres choose their axial ligands
 /// from the coordinates).
 pub fn make_template(inner: &dyn Any, mol: &Molecule, grain: usize) -> Result<Option<Template>> {
+    Ok(make_template_with_nb(inner, mol, grain, false)?.map(|(t, _)| t))
+}
+
+/// [`make_template`], with (`want_nb`) the parameters of the approximate
+/// nonbonded backend for the same graph, extracted from the same typing.
+pub(crate) fn make_template_with_nb(
+    inner: &dyn Any,
+    mol: &Molecule,
+    grain: usize,
+    want_nb: bool,
+) -> Result<Option<(Template, Option<NbParams>)>> {
     if let Some(b) = inner.downcast_ref::<UffBuilder>() {
         check_coords(mol)?;
         if (0..mol.num_atoms())
@@ -336,13 +348,19 @@ pub fn make_template(inner: &dyn Any, mol: &Molecule, grain: usize) -> Result<Op
             .unwrap_or(c.segments.len());
         let after = c.segments.split_off(split);
         let nb = NbTemplate::uff(mol, &params, b.vdw_thresh, b.ignore_interfrag_interactions);
-        return Ok(Some(Template {
+        let approx = if want_nb {
+            Some(approx_params::extract(mol, inner)?)
+        } else {
+            None
+        };
+        let t = Template {
             bonded: Arc::new(c.bonded),
             before: c.segments,
             after,
             nb: Arc::new(nb),
             mmff: false,
-        }));
+        };
+        return Ok(Some((t, approx)));
     }
     if let Some(b) = inner.downcast_ref::<MmffBuilder>() {
         check_coords(mol)?;
@@ -357,13 +375,19 @@ pub fn make_template(inner: &dyn Any, mol: &Molecule, grain: usize) -> Result<Op
         c.bonded.plan(grain);
         debug_assert!(c.opaque.is_empty() && c.constraints.is_empty());
         let nb = NbTemplate::mmff(&props, b);
-        return Ok(Some(Template {
+        let approx = if want_nb {
+            Some(approx_params::extract_mmff_with(mol, &props, b)?)
+        } else {
+            None
+        };
+        let t = Template {
             bonded: Arc::new(c.bonded),
             before: c.segments,
             after: Vec::new(),
             nb: Arc::new(nb),
             mmff: true,
-        }));
+        };
+        return Ok(Some((t, approx)));
     }
     Ok(None)
 }

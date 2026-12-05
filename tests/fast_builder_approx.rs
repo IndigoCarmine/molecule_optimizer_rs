@@ -118,6 +118,38 @@ fn approximate_without_cutoff_equals_exact() {
     );
 }
 
+/// The approximate backend's parameters are cached with the template: a
+/// second geometry of the same graph reuses them and gives the same energy
+/// and gradient as a build without the cache.
+#[test]
+fn approximate_cached_parameters_equal_uncached() {
+    let mol = paracetamol();
+    let mut moved = mol.clone();
+    for (k, p) in moved.coords.iter_mut().enumerate() {
+        p[k % 3] += 0.05 * ((k % 5) as f64 - 2.0);
+    }
+    let opts = FastOptions::approximate().cutoff(8.0);
+    let check = |name: &str, cached: &dyn ForceFieldBuilder, fresh: &dyn ForceFieldBuilder| {
+        for m in [&mol, &moved, &mol] {
+            let pos = m.flat_coords();
+            let a = cached.build_dyn(m, &[]).unwrap();
+            let b = fresh.build_dyn(m, &[]).unwrap();
+            let (mut ga, mut gb) = (vec![0.0; pos.len()], vec![0.0; pos.len()]);
+            let (ea, eb) = (a.energy_grad(&pos, &mut ga), b.energy_grad(&pos, &mut gb));
+            assert_eq!(ea.to_bits(), eb.to_bits(), "{name}: energy {ea} vs {eb}");
+            assert_eq!(ga, gb, "{name}: gradient");
+        }
+    };
+    let cached = FastBuilder::new(MmffBuilder::default(), opts.clone());
+    let fresh = FastBuilder::new(MmffBuilder::default(), opts.clone().cache(false));
+    check("MMFF", &cached, &fresh);
+    assert_eq!(cached.cache_len(), 1);
+    let cached = FastBuilder::new(UffBuilder::default(), opts.clone());
+    let fresh = FastBuilder::new(UffBuilder::default(), opts.cache(false));
+    check("UFF", &cached, &fresh);
+    assert_eq!(cached.cache_len(), 1);
+}
+
 #[test]
 fn optimize_periodic_water_box_with_pme() {
     let mol = water_box([3, 3, 3], 3.1, 11);

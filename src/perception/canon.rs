@@ -485,12 +485,41 @@ struct Partitions {
     next: Vec<i32>,
     changed: Vec<i32>,
     touched: Vec<bool>,
+    /// The indices set in `touched`, so that activating them costs the
+    /// number touched rather than a scan of all atoms (which made ranking a
+    /// system of many identical molecules quadratic).
+    touched_list: Vec<usize>,
     activeset: i32,
     /// scratch for the per-partition merge sort (reused across partitions)
     mem: Vec<usize>,
 }
 
 impl Partitions {
+    fn touch(&mut self, ii: usize) {
+        if !self.touched[ii] {
+            self.touched[ii] = true;
+            self.touched_list.push(ii);
+        }
+    }
+
+    /// Pushes the partitions at the touched indices onto the active set,
+    /// in ascending index order (RDKit scans `touched` from 0 to n), and
+    /// clears `touched`.
+    fn activate_touched(&mut self) {
+        let mut list = std::mem::take(&mut self.touched_list);
+        list.sort_unstable();
+        for &ii in &list {
+            let part = self.order[ii];
+            if self.count[part] > 1 && self.next[part] == -2 {
+                self.next[part] = self.activeset;
+                self.activeset = part as i32;
+            }
+            self.touched[ii] = false;
+        }
+        list.clear();
+        self.touched_list = list;
+    }
+
     /// `ActivatePartitions`.
     fn activate(&mut self) {
         let n = self.order.len();
@@ -513,7 +542,6 @@ impl Partitions {
 
 /// `RefinePartitions` (mode = true).
 fn refine(r: &mut Ranker, f: Functor, p: &mut Partitions) {
-    let n = r.atoms.len();
     let mut symclass: i32 = 0;
     while p.activeset != -1 {
         let partition = p.activeset as usize;
@@ -551,19 +579,10 @@ fn refine(r: &mut Ranker, f: Functor, p: &mut Partitions) {
             let index = p.order[offset + i];
             for j in 0..r.atoms[index].degree {
                 let nb = r.atoms[index].nbr_ids[j];
-                p.touched[r.atoms[nb].index as usize] = true;
+                p.touch(r.atoms[nb].index as usize);
             }
         }
-        for ii in 0..n {
-            if p.touched[ii] {
-                let part = p.order[ii];
-                if p.count[part] > 1 && p.next[part] == -2 {
-                    p.next[part] = p.activeset;
-                    p.activeset = part as i32;
-                }
-                p.touched[ii] = false;
-            }
-        }
+        p.activate_touched();
     }
 }
 
@@ -586,19 +605,10 @@ fn break_ties(r: &mut Ranker, f: Functor, p: &mut Partitions) {
             }
             for j in 0..r.atoms[index].degree {
                 let nb = r.atoms[index].nbr_ids[j];
-                p.touched[r.atoms[nb].index as usize] = true;
+                p.touch(r.atoms[nb].index as usize);
                 p.changed[nb] = 1;
             }
-            for ii in 0..n as usize {
-                if p.touched[ii] {
-                    let npart = p.order[ii];
-                    if p.count[npart] > 1 && p.next[npart] == -2 {
-                        p.next[npart] = p.activeset;
-                        p.activeset = npart as i32;
-                    }
-                    p.touched[ii] = false;
-                }
-            }
+            p.activate_touched();
             refine(r, f, p);
         }
         if r.atoms[partition].index != old_part {
@@ -617,12 +627,20 @@ fn compare_ring_atoms_concerning_num_neighbors(r: &mut Ranker) {
     let mut last_level = vec![false; n];
     let mut current_level = vec![false; n];
     let mut revisited = vec![0i32; n];
+    // the entries set in `visited` / `last_level`, cleared one by one: a
+    // full reset per ring atom is quadratic in a system of many molecules
+    let mut visited_set: Vec<usize> = Vec::new();
+    let mut last_set: Vec<usize> = Vec::new();
     for idx in 0..n {
         if !ring_flags[idx] {
             continue;
         }
-        visited.iter_mut().for_each(|x| *x = false);
-        last_level.iter_mut().for_each(|x| *x = false);
+        for i in visited_set.drain(..) {
+            visited[i] = false;
+        }
+        for i in last_set.drain(..) {
+            last_level[i] = false;
+        }
         let mut neighbors: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
         neighbors.push_back(idx);
         let mut neighbor_num: Vec<i32> = Vec::new();
@@ -634,14 +652,21 @@ fn compare_ring_atoms_concerning_num_neighbors(r: &mut Ranker) {
                 if !ring_flags[nidx] {
                     continue;
                 }
-                last_level[nidx] = true;
-                visited[nidx] = true;
+                if !last_level[nidx] {
+                    last_level[nidx] = true;
+                    last_set.push(nidx);
+                }
+                if !visited[nidx] {
+                    visited[nidx] = true;
+                    visited_set.push(nidx);
+                }
                 for j in 0..r.atoms[nidx].degree {
                     let iidx = r.atoms[nidx].nbr_ids[j];
                     if !visited[iidx] {
                         current_level[iidx] = true;
                         num_level_nbrs += 1;
                         visited[iidx] = true;
+                        visited_set.push(iidx);
                         next_level.push(iidx);
                     }
                 }
@@ -658,9 +683,12 @@ fn compare_ring_atoms_concerning_num_neighbors(r: &mut Ranker) {
                     }
                 }
             }
-            last_level.iter_mut().for_each(|x| *x = false);
+            for i in last_set.drain(..) {
+                last_level[i] = false;
+            }
             for &i in &next_level {
                 last_level[i] = true;
+                last_set.push(i);
             }
             for &i in &next_level {
                 current_level[i] = false;
@@ -731,6 +759,7 @@ pub fn rank_fragment_atoms(mol: &Molecule, ri: &RingInfo) -> Vec<usize> {
         next: vec![0; n],
         changed: vec![1; n],
         touched: vec![false; n],
+        touched_list: Vec::new(),
         activeset: -1,
         mem: Vec::new(),
     };

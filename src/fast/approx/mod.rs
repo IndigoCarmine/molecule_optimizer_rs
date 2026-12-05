@@ -124,7 +124,8 @@ pub(crate) struct Explicit {
 
 /// Approximate nonbonded backend.
 pub struct ApproxNonbonded {
-    pub(crate) p: NbParams,
+    /// Shared with the [`super::FastBuilder`] cache entry of the molecule.
+    pub(crate) p: Arc<NbParams>,
     pub(crate) kp: KernelParams,
     opts: ApproxOptions,
     simd: bool,
@@ -185,6 +186,13 @@ pub fn build_approx_nonbonded(
     opts: &ApproxOptions,
     simd: bool,
 ) -> Result<ApproxNonbonded> {
+    check_options(mol, opts)?;
+    let p = params::extract(mol, inner_builder)?;
+    build_approx_nonbonded_with(mol, Arc::new(p), opts, simd)
+}
+
+/// Checks the options and the coordinates before the (expensive) typing.
+fn check_options(mol: &Molecule, opts: &ApproxOptions) -> Result<()> {
     let rc = opts.cutoff;
     if !(rc > 0.0 && rc.is_finite()) {
         return Err(Error::InvalidArgument(format!(
@@ -200,7 +208,19 @@ pub fn build_approx_nonbonded(
     if mol.coords.len() != mol.num_atoms() {
         return Err(Error::InvalidArgument("molecule has no coordinates".into()));
     }
-    let p = params::extract(mol, inner_builder)?;
+    Ok(())
+}
+
+/// [`build_approx_nonbonded`] with the parameters already extracted
+/// ([`params::extract`] for this molecular graph and builder).
+pub(crate) fn build_approx_nonbonded_with(
+    mol: &Molecule,
+    p: Arc<NbParams>,
+    opts: &ApproxOptions,
+    simd: bool,
+) -> Result<ApproxNonbonded> {
+    check_options(mol, opts)?;
+    let rc = opts.cutoff;
     let cell = mol.cell;
     let rlist = rc + opts.buffer;
     if let Some(c) = &cell {

@@ -517,7 +517,16 @@ pub struct FastBuilder<B: ForceFieldBuilder + 'static> {
     inner: B,
     opts: FastOptions,
     name: String,
-    cache: Mutex<HashMap<Vec<u64>, Arc<Template>>>,
+    cache: Mutex<HashMap<Vec<u64>, Cached>>,
+}
+
+/// One cached molecular graph: the template and, in approximate mode, the
+/// parameters of the approximate nonbonded backend (typing and charges are
+/// as expensive as the template for large systems).
+#[derive(Clone)]
+struct Cached {
+    template: Arc<Template>,
+    approx: Option<Arc<approx::params::NbParams>>,
 }
 
 impl<B: ForceFieldBuilder + 'static> std::fmt::Debug for FastBuilder<B> {
@@ -557,7 +566,7 @@ impl<B: ForceFieldBuilder + 'static> FastBuilder<B> {
         &self.inner
     }
 
-    fn template(&self, mol: &Molecule) -> Result<Option<Arc<Template>>> {
+    fn template(&self, mol: &Molecule) -> Result<Option<Cached>> {
         if !self.opts.cache || !compile::is_cacheable_builder(self.inner_any()) {
             return Ok(None);
         }
@@ -576,11 +585,20 @@ impl<B: ForceFieldBuilder + 'static> FastBuilder<B> {
             }
             return Ok(Some(t));
         }
-        let Some(t) = compile::make_template(self.inner_any(), mol, self.opts.parallel_grain)?
+        let want_nb = matches!(self.opts.mode, FastMode::Approximate(_));
+        let Some((t, nb)) = compile::make_template_with_nb(
+            self.inner_any(),
+            mol,
+            self.opts.parallel_grain,
+            want_nb,
+        )?
         else {
             return Ok(None);
         };
-        let t = Arc::new(t);
+        let t = Cached {
+            template: Arc::new(t),
+            approx: nb.map(Arc::new),
+        };
         let mut c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         if c.len() >= CACHE_CAPACITY {
             c.clear();
@@ -589,19 +607,29 @@ impl<B: ForceFieldBuilder + 'static> FastBuilder<B> {
         Ok(Some(t))
     }
 
-    fn approx_backend(&self, mol: &Molecule) -> Result<Option<Nb>> {
-        match &self.opts.mode {
-            FastMode::Exact => Ok(None),
-            FastMode::Approximate(a) => {
-                #[cfg(feature = "gpu")]
-                if let Some(ctx) = &self.opts.gpu {
-                    let nb = gpu::build_gpu_nonbonded(mol, self.inner_any(), a, ctx)?;
-                    return Ok(Some(Nb::Other(Box::new(nb))));
-                }
-                let nb = approx::build_approx_nonbonded(mol, self.inner_any(), a, self.opts.simd)?;
-                Ok(Some(Nb::Other(Box::new(nb))))
-            }
+    /// The approximate backend in approximate mode, from the cached
+    /// parameters `params` if given (extracted from `mol` otherwise).
+    fn approx_backend(
+        &self,
+        mol: &Molecule,
+        params: Option<Arc<approx::params::NbParams>>,
+    ) -> Result<Option<Nb>> {
+        let FastMode::Approximate(a) = &self.opts.mode else {
+            return Ok(None);
+        };
+        #[cfg(feature = "gpu")]
+        if let Some(ctx) = &self.opts.gpu {
+            let nb = match params {
+                Some(p) => gpu::build_gpu_nonbonded_with(mol, p, a, ctx)?,
+                None => gpu::build_gpu_nonbonded(mol, self.inner_any(), a, ctx)?,
+            };
+            return Ok(Some(Nb::Other(Box::new(nb))));
         }
+        let nb = match params {
+            Some(p) => approx::build_approx_nonbonded_with(mol, p, a, self.opts.simd)?,
+            None => approx::build_approx_nonbonded(mol, self.inner_any(), a, self.opts.simd)?,
+        };
+        Ok(Some(Nb::Other(Box::new(nb))))
     }
 
     fn approx_labels(&self) -> NbLabels {
@@ -613,8 +641,12 @@ impl<B: ForceFieldBuilder + 'static> FastBuilder<B> {
     pub fn build_fast(&self, mol: &Molecule, constraints: &[Constraint]) -> Result<FastForceField> {
         let n = mol.num_atoms();
         let (simd, grain) = (self.opts.simd, self.opts.parallel_grain);
-        if let Some(t) = self.template(mol)? {
-            let (nb, nb_labels) = match self.approx_backend(mol)? {
+        if let Some(Cached {
+            template: t,
+            approx,
+        }) = self.template(mol)?
+        {
+            let (nb, nb_labels) = match self.approx_backend(mol, approx)? {
                 Some(nb) => (nb, self.approx_labels()),
                 None => {
                     let e = t.nb.select(&mol.coords, grain, simd);
@@ -651,7 +683,7 @@ impl<B: ForceFieldBuilder + 'static> FastBuilder<B> {
         }
         // generic path: compile the wrapped force field
         let ff = self.inner.build(mol, constraints)?;
-        let approx = self.approx_backend(mol)?;
+        let approx = self.approx_backend(mol, None)?;
         let mut c = compile::compile(ff.contribs(), approx.is_some());
         c.bonded.plan(grain);
         let (nb, nb_labels) = match approx {

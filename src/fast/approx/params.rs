@@ -184,6 +184,16 @@ fn topology(mol: &Molecule, mask_14: bool) -> (Vec<Vec<u32>>, PairVec, PairVec) 
 
 fn extract_mmff(mol: &Molecule, b: &MmffBuilder) -> Result<NbParams> {
     let props = MmffMolProperties::new(mol, b.variant)?;
+    extract_mmff_with(mol, &props, b)
+}
+
+/// MMFF parameters from already computed molecule properties (typing and
+/// charges of `mol`).
+pub(crate) fn extract_mmff_with(
+    mol: &Molecule,
+    props: &MmffMolProperties,
+    b: &MmffBuilder,
+) -> Result<NbParams> {
     if !props.is_valid() {
         return Err(Error::MissingParameters(format!(
             "{}: missing MMFF atom types",

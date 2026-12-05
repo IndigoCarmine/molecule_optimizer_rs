@@ -10,6 +10,7 @@
 //! BSD 3-Clause license (see `LICENSE-RDKIT.txt`). The MMFF94 parameters are
 //! Copyright (c) Merck and Co., Inc., 1994, 1995, 1996 (see the table headers).
 
+use crate::error::{Error, Result};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -670,7 +671,7 @@ impl TorTable {
         jt: u8,
         kt: u8,
         lt: u8,
-    ) -> (u8, Option<MmffTor>) {
+    ) -> Result<(u8, Option<MmffTor>)> {
         let mut res: Option<MmffTor> = None;
         let mut iter: u32 = 0;
         let mut max_iter: u32 = 5;
@@ -688,6 +689,17 @@ impl TorTable {
                 2 => (3, 1),
                 x => (x as usize, x as usize),
             };
+            // A torsion of type 5 whose fallback type has no parameters at
+            // any wildcard level makes RDKit's loop run once more and read
+            // past `eqLevel[3]` (undefined behavior): there is no parameter
+            // for this torsion, so report it instead.
+            if iw >= 4 || lw >= 4 {
+                return Err(Error::MissingParameters(format!(
+                    "MMFF torsion parameters for atom types {it}-{jt}-{kt}-{lt} \
+                     (torsion type {}, fallback {})",
+                    tor_type.0, tor_type.1
+                )));
+            }
             let mut ci = def.level(it, iw);
             let mut cj = jt;
             let mut ck = kt;
@@ -706,7 +718,7 @@ impl TorTable {
             }
             iter += 1;
         }
-        (can_tor_type, res)
+        Ok((can_tor_type, res))
     }
 }
 

@@ -9,8 +9,9 @@
 //! BSD-3-Clause.
 
 use super::bounds::BoundsMatrix;
-use super::uff_params::{calc_bond_rest_length, uff_atom_params};
 use crate::core::{BondOrder, BondStereo, Hybridization, Molecule, element};
+use crate::ff::uff::atom_typer::atom_types_and_params;
+use crate::ff::uff::bond_stretch::calc_bond_rest_length;
 use crate::perception::rings::RingInfo;
 use std::collections::{BTreeMap, HashSet};
 use std::f64::consts::PI;
@@ -268,7 +269,7 @@ fn squish_bond(cx: &Ctx, b: usize) -> bool {
 }
 
 fn set12_bounds(cx: &Ctx, mmat: &mut BoundsMatrix, acc: &mut ComputedData) -> bool {
-    let (params, _found_all) = uff_atom_params(cx.mol);
+    let (_labels, params, _found_all) = atom_types_and_params(cx.mol);
     let mut squish = vec![false; cx.na];
     for b in 0..cx.nb {
         if squish_bond(cx, b) {
@@ -1339,19 +1340,7 @@ fn set_lower_bound_vdw(cx: &Ctx, mmat: &mut BoundsMatrix, dmat: &[f64]) {
 /// Topological distance matrix as doubles (RDKit `MolOps::getDistanceMat`,
 /// disconnected pairs get 1e8).
 pub fn distance_matrix(mol: &Molecule) -> Vec<f64> {
-    let n = mol.num_atoms();
-    let td = mol.topological_distances();
-    let mut out = vec![0.0; n * n];
-    for i in 0..n {
-        for j in 0..n {
-            out[i * n + j] = if td[i][j] == usize::MAX {
-                1e8
-            } else {
-                td[i][j] as f64
-            };
-        }
-    }
-    out
+    mol.topological_distance_matrix()
 }
 
 fn ring_info(mol: &Molecule) -> std::borrow::Cow<'_, RingInfo> {

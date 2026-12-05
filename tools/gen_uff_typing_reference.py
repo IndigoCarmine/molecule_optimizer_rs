@@ -1,5 +1,5 @@
 """Generates RDKit reference data for the UFF atom typing used by the
-distance-geometry bounds-matrix builder (src/distgeom/uff_params.rs).
+distance-geometry bounds-matrix builder (src/ff/uff, re-exported by src/distgeom/uff_params.rs).
 
 Usage:
     py tools/gen_uff_typing_reference.py [extra]
@@ -34,7 +34,7 @@ from rdkit.Chem import rdDistGeom, rdForceFieldHelpers
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.normpath(os.path.join(HERE, ".."))
 OUT = os.path.join(ROOT, "tests", "data", "etkdg")
-TABLE = os.path.join(ROOT, "src", "distgeom", "data", "uff_params.txt")
+TABLE = os.path.join(ROOT, "src", "data", "uff_params.tsv")
 
 EXTRA = [
     ("dmso", "CS(=O)C"),

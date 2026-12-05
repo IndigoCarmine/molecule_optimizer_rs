@@ -22,13 +22,9 @@
 
 use super::point::P3;
 use crate::ff::Contrib;
+use crate::ff::utils::is_double_zero;
 
 const RAD2DEG: f64 = 180.0 / std::f64::consts::PI;
-
-#[inline]
-fn is_double_zero(x: f64) -> bool {
-    x < 1.0e-10 && x > -1.0e-10
-}
 
 #[inline]
 fn distance2(pos: &[f64], i: usize, j: usize, dim: usize) -> f64 {

@@ -10,6 +10,9 @@
 pub mod bfgs;
 pub mod fire;
 
+use crate::core::Molecule;
+use crate::core::geometry::V3;
+use crate::error::Result;
 use crate::ff::ForceField;
 use std::ops::ControlFlow;
 
@@ -117,6 +120,21 @@ pub struct IterationInfo<'a> {
 /// instead.
 pub trait Observer {
     fn on_iteration(&mut self, info: &IterationInfo<'_>) -> ControlFlow<()>;
+}
+
+/// Produces starting geometries for minimization (conformer search).
+/// `conf_id` selects the (deterministic) random stream, so results do not
+/// depend on scheduling. Re-exported as `calc::conformer::ConformerGenerator`.
+pub trait ConformerGenerator: Send + Sync {
+    fn name(&self) -> &str;
+    /// Generates conformer `conf_id`. The observer sees internal
+    /// minimization steps (positions may be 4D); it may stop the run.
+    fn generate(
+        &self,
+        mol: &Molecule,
+        conf_id: usize,
+        observer: &mut dyn Observer,
+    ) -> Result<Vec<V3>>;
 }
 
 /// Observer that never stops.

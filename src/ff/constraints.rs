@@ -3,7 +3,7 @@
 //! Port of RDKit `Code/ForceField/{Distance,Angle,Torsion,Position}Constraint.cpp`
 //! (BSD-3-Clause, Copyright (C) 2013-2020 Paolo Tosco and other RDKit contributors).
 
-use super::utils::{RAD2DEG, Torsion, add_grad, distance, normalize_angle_deg, p3};
+use super::utils::{AngleGeom, RAD2DEG, Torsion, add_grad, distance, normalize_angle_deg, p3};
 use super::{Contrib, ContribForceField};
 use crate::core::geometry::{V3, cross, dot, norm, scale, sub};
 
@@ -251,30 +251,20 @@ impl Contrib for AngleConstraintContrib {
 }
 
 impl AngleConstraintContrib {
-    /// Bond vectors `i - j`, `k - j`, their clamped squared lengths, and the
-    /// flat-bottom deviation (degrees).
+    /// Angle geometry and the flat-bottom deviation (degrees).
     #[inline]
-    fn geom(&self, pos: &[f64]) -> ((V3, V3, f64, f64), f64) {
-        let r0 = sub(p3(pos, self.i), p3(pos, self.j));
-        let r1 = sub(p3(pos, self.k), p3(pos, self.j));
-        let l0 = dot(r0, r0).max(1e-5);
-        let l1 = dot(r1, r1).max(1e-5);
-        let c = (dot(r0, r1) / (l0 * l1).sqrt()).clamp(-1.0, 1.0);
-        ((r0, r1, l0, l1), self.term(RAD2DEG * c.acos()))
+    fn geom(&self, pos: &[f64]) -> (AngleGeom, f64) {
+        let g = AngleGeom::new(pos, self.i, self.j, self.k);
+        let t = self.term(RAD2DEG * g.theta);
+        (g, t)
     }
     #[inline]
-    fn grad_of(&self, (r0, r1, l0, l1): (V3, V3, f64, f64), t: f64, grad: &mut [f64]) {
-        let de = 2.0 * RAD2DEG * self.force * t;
-        let rp = cross(r1, r0);
-        let pre = de / norm(rp).max(1e-5);
-        let t0 = -pre / l0;
-        let t1 = pre / l1;
-        let d0 = scale(cross(r0, rp), t0);
-        let d2 = scale(cross(r1, rp), t1);
-        let d1 = scale([d0[0] + d2[0], d0[1] + d2[1], d0[2] + d2[2]], -1.0);
-        add_grad(grad, self.i, d0);
-        add_grad(grad, self.j, d1);
-        add_grad(grad, self.k, d2);
+    fn grad_of(&self, g: AngleGeom, t: f64, grad: &mut [f64]) {
+        g.add_grad(
+            2.0 * RAD2DEG * self.force * t,
+            [self.i, self.j, self.k],
+            grad,
+        );
     }
 }
 

@@ -4,6 +4,7 @@ pub mod cell;
 pub mod element;
 pub mod geometry;
 pub mod molecule;
+pub mod rings;
 
 pub use cell::UnitCell;
 pub use element::{ElementData, atomic_number, element};

@@ -2,7 +2,7 @@
 
 use super::cell::UnitCell;
 use super::element::element;
-use crate::perception::rings::RingInfo;
+use super::rings::RingInfo;
 use std::collections::BTreeMap;
 
 /// Bond order / type (mirrors the subset of RDKit `Bond::BondType` we need).
@@ -461,6 +461,19 @@ impl Molecule {
         d
     }
 
+    /// Topological distance matrix as doubles, row major (RDKit
+    /// `MolOps::getDistanceMat`); disconnected pairs get 1e8.
+    pub fn topological_distance_matrix(&self) -> Vec<f64> {
+        let n = self.atoms.len();
+        let mut out = vec![0.0; n * n];
+        for (i, row) in self.topological_distances().into_iter().enumerate() {
+            for (j, d) in row.into_iter().enumerate() {
+                out[i * n + j] = if d == usize::MAX { 1.0e8 } else { d as f64 };
+            }
+        }
+        out
+    }
+
     /// Shortest bond path between two atoms (inclusive), if connected.
     pub fn shortest_path(&self, from: usize, to: usize) -> Option<Vec<usize>> {
         let n = self.atoms.len();
@@ -546,14 +559,6 @@ impl Molecule {
             out.push(members);
         }
         out
-    }
-
-    /// Ring info, computing it on demand if needed.
-    pub fn rings(&mut self) -> &RingInfo {
-        if self.ring_info.is_none() {
-            self.ring_info = Some(RingInfo::compute(self));
-        }
-        self.ring_info.as_ref().unwrap()
     }
 
     /// Ring info if already computed.

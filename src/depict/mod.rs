@@ -28,7 +28,8 @@ mod utils;
 
 use crate::core::{BondOrder, BondStereo, Molecule};
 use crate::error::{Error, Result};
-use crate::perception::{has_3d_coords, legacy_stereo, rings::RingInfo};
+use crate::perception::rings::{RingInfo, pick_fused_rings, ring_neighbor_map};
+use crate::perception::{has_3d_coords, legacy_stereo};
 use efrag::{EmbeddedFrag, FragList};
 use geom::Point2D;
 use std::collections::BTreeMap;
@@ -124,7 +125,7 @@ pub fn compute_2d_coords(mol: &Molecule, params: &Compute2DCoordsParams) -> Resu
         .collect();
     let mut efrags = compute_initial_coords(&ctx, &coord_map);
 
-    let dmat = utils::distance_matrix(&cp);
+    let dmat = cp.topological_distance_matrix();
     let mut rng = MinStd::new(42);
     for f in efrags.iter_mut() {
         if params.n_samples > 0 && params.n_flips_per_sample > 0 {
@@ -194,11 +195,12 @@ fn compute_initial_coords(ctx: &Ctx, coord_map: &BTreeMap<usize, Point2D>) -> Ve
     // fused ring systems
     let arings = &ctx.ri.atom_rings;
     if !arings.is_empty() {
-        let map = utils::ring_neighbor_map(arings);
+        let map = ring_neighbor_map(arings);
         let mut done = vec![false; arings.len()];
         let mut curr = 0;
         loop {
-            let fused = utils::pick_fused_rings(curr, &map, &mut done);
+            let mut fused = Vec::new();
+            pick_fused_rings(curr, |r| map[r].as_slice(), &mut fused, &mut done);
             let frings: Vec<Vec<usize>> = fused.iter().map(|&r| arings[r].clone()).collect();
             let mut f = EmbeddedFrag::fused_rings(ctx, &frings);
             f.setup_new_neighs(ctx);

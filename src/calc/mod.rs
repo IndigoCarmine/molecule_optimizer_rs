@@ -9,6 +9,7 @@ pub mod conformer;
 pub mod energy;
 pub mod optimize;
 pub mod scan;
+mod search;
 
 use crate::ff::ForceFieldBuilder;
 use std::sync::Arc;
@@ -29,6 +30,33 @@ pub type StructureItem = (Arc<crate::core::Molecule>, Option<Vec<[f64; 3]>>);
 
 pub(crate) fn to_points(flat: &[f64]) -> Vec<[f64; 3]> {
     flat.as_chunks::<3>().0.to_vec()
+}
+
+impl Frame {
+    /// The current state of a minimization of `n_atoms` atoms; the
+    /// coordinates may have more than three dimensions per atom (distance
+    /// geometry), only the first three are kept.
+    pub(crate) fn from_iteration(info: &crate::optim::IterationInfo<'_>, n_atoms: usize) -> Frame {
+        let dim = info.pos.len() / n_atoms.max(1);
+        let coords = if dim == 3 {
+            to_points(info.pos)
+        } else {
+            (0..n_atoms)
+                .map(|i| {
+                    [
+                        info.pos[dim * i],
+                        info.pos[dim * i + 1],
+                        info.pos[dim * i + 2],
+                    ]
+                })
+                .collect()
+        };
+        Frame {
+            coords,
+            energy: info.energy,
+            iteration: info.iteration,
+        }
+    }
 }
 
 pub(crate) fn to_flat(pts: &[[f64; 3]]) -> Vec<f64> {

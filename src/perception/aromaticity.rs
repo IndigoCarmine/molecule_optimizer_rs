@@ -2,7 +2,7 @@
 //! (`Code/GraphMol/Aromaticity.cpp`, BSD-3-Clause,
 //! Copyright (C) 2003-2021 Greg Landrum and other RDKit contributors).
 
-use super::rings::RingInfo;
+use super::rings::{RingInfo, pick_fused_rings};
 use crate::core::element::more_electronegative;
 use crate::core::{BondOrder, Molecule, element};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -194,32 +194,6 @@ fn apply_huckel(ring: &[usize], edon: &[Donor], min_ring_size: usize) -> bool {
         (rlw..=rup).any(|rie| (rie - 2) % 4 == 0)
     } else {
         rup == 2
-    }
-}
-
-fn pick_fused_rings(
-    curr: usize,
-    neigh: &BTreeMap<usize, Vec<usize>>,
-    res: &mut Vec<usize>,
-    done: &mut [bool],
-) {
-    done[curr] = true;
-    res.push(curr);
-    let mut stack = vec![(curr, 0usize)];
-    while let Some(top) = stack.last_mut() {
-        let neighs = &neigh[&top.0];
-        if top.1 == neighs.len() {
-            stack.pop();
-            continue;
-        }
-        let nb = neighs[top.1];
-        top.1 += 1;
-        if done[nb] {
-            continue;
-        }
-        done[nb] = true;
-        res.push(nb);
-        stack.push((nb, 0));
     }
 }
 
@@ -464,7 +438,7 @@ pub fn set_aromaticity(mol: &mut Molecule) {
     let mut curr = 0;
     while curr < cnrs {
         let mut fused = Vec::new();
-        pick_fused_rings(curr, &neigh, &mut fused, &mut fus_done);
+        pick_fused_rings(curr, |r| neigh[&r].as_slice(), &mut fused, &mut fus_done);
         apply_huckel_to_fused(mol, &crings, &cbrings, &fused, &edon, &neigh, 6, 0);
         match (0..cnrs).find(|&r| !fus_done[r]) {
             Some(r) => curr = r,

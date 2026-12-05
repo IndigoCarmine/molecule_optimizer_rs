@@ -19,7 +19,11 @@ The force fields (UFF, MMFF94/MMFF94s), the BFGS minimizer and the distance-geom
 
 The test suite compares against data generated with RDKit (`tools/gen_*.py`): atom types, partial charges, energies and per-term energies, gradients, ETKDG embeddings, ring perception, SMARTS matching, minimized structures and 2D depictions. On the benchmark set (`benches/data/set`, 110 molecules), energies at the initial and at RDKit-optimized structures match RDKit to better than 1e-9 relative, and minimizations from the same start agree within 3e-7 kcal/mol and 1.2e-4 Å heavy-atom RMSD.
 
-2D depictions are compared coordinate by coordinate (1e-6 Å). That exact agreement is verified on Windows, where the reference data was generated. Where a layout step has a geometric tie, such as equal gaps around an atom, the choice comes down to the last bit of the platform math library's `sin`/`cos`/`acos`/`atan2`, as it does in RDKit itself, so on Linux and macOS a few percent of molecules (about 5 % of the test depictions) get a different but equally valid layout.
+Random molecules: `tools/rdkit_fuzz` generates random SMILES, embeds them with RDKit (ETKDGv3) and minimizes each with RDKit and with this crate (`examples/rdkit_compare.rs`) in a loop, recording every molecule whose energies or convergence differ (`cd tools/rdkit_fuzz && uv run fuzz.py`, see the script's docstring for options and output files).
+
+2D depictions are compared coordinate by coordinate (1e-6 Å). Where a layout step has a geometric tie, such as equal gaps around an atom, the choice comes down to the last bit of the platform math library's `sin`/`cos`/`acos`/`atan2`, as it does in RDKit itself, so a small fraction of molecules get a different but equally valid layout (with the current reference, RDKit 2026.09.3 generated on Linux: 12 of 1462 test depictions on Linux).
+
+Ring order follows RDKit 2026.09.3, which sorts the rings by size and then by atom indices (rdkit/rdkit#9839); MMFF aromaticity and 2D depiction depend on that order. The ring and depiction references were regenerated with RDKit 2026.09.3; the other references were generated with 2026.09.1.
 
 ## MACE (optional)
 

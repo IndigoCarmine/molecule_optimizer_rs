@@ -22,7 +22,9 @@
 //! in the order of `RDL_getRCyclesIterator`: per biconnected component (in
 //! Tarjan completion order), per unique ring family, per relevant cycle
 //! family, per pair of shortest paths.  Each ring is then normalized (start at
-//! the smallest atom index, continue towards the smaller neighbor).
+//! the smallest atom index, continue towards the smaller neighbor), and since
+//! RDKit 2026.09.3 (rdkit/rdkit#9839) the rings are sorted by size, then
+//! lexicographically by their atoms (`MolOps::details::ringComparer`).
 //!
 //! RingDecomposerLib sorts the cycle families by weight; families of equal
 //! weight keep their generation order (as in the reference RDKit build).
@@ -899,6 +901,9 @@ fn atom_rings_impl(mol: &Molecule, include_dative: bool, initial_depth: usize) -
             }
         }
     }
+    // RingInfo::atomRelevantCycles (RDKit 2026.09.3): smallest rings first
+    // across all fragments, ties by atom list
+    rings.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
     rings
 }
 

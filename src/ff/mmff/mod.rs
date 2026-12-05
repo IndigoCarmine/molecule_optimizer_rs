@@ -136,7 +136,7 @@ impl MmffBuilder {
             ));
         }
         let mut ff = ContribForceField::new(mol.num_atoms(), 3);
-        builder::add_mmff_terms(&mut ff, props, &mol.coords, self);
+        builder::add_mmff_terms(&mut ff, props, &mol.coords, self)?;
         ff.add_constraints(&mol.coords, constraints);
         Ok(ff)
     }

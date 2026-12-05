@@ -1931,14 +1931,14 @@ impl MmffMolProperties {
         i2: usize,
         i3: usize,
         i4: usize,
-    ) -> Option<(u8, MmffTor)> {
+    ) -> Result<Option<(u8, MmffTor)>> {
         let mol = &self.tm.mol;
         if !self.valid
             || mol.bond_between(i1, i2).is_none()
             || mol.bond_between(i2, i3).is_none()
             || mol.bond_between(i3, i4).is_none()
         {
-            return None;
+            return Ok(None);
         }
         let p = self.params;
         let at = [
@@ -1948,7 +1948,7 @@ impl MmffMolProperties {
             self.atom_types[i4],
         ];
         let tt = self.torsion_type(i1, i2, i3, i4);
-        let (used, params) = p.tor.get(&p.def, tt, at[0], at[1], at[2], at[3]);
+        let (used, params) = p.tor.get(&p.def, tt, at[0], at[1], at[2], at[3])?;
         let mut tor_type = if used != 0 { used } else { tt.0 };
         let params = match params {
             Some(x) => x,
@@ -1958,9 +1958,9 @@ impl MmffMolProperties {
             }
         };
         if is_double_zero(params.v1) && is_double_zero(params.v2) && is_double_zero(params.v3) {
-            return None;
+            return Ok(None);
         }
-        Some((tor_type, params))
+        Ok(Some((tor_type, params)))
     }
 
     /// RDKit `getMMFFOopBendParams`.

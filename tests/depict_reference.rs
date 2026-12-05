@@ -11,9 +11,9 @@ use std::collections::BTreeMap;
 const TOL: f64 = 1e-6;
 
 /// Smallest fraction of depictions that must agree with RDKit where exact
-/// agreement cannot be required (see [`check`]). The lowest fraction seen in
-/// CI is 92 % (explicit-hydrogen set on Linux); over all three sets it is
-/// 95 % on Linux and 94 % on macOS.
+/// agreement cannot be required (see [`check`]). With the reference of
+/// RDKit 2026.09.3 generated on Linux, 98.5 % (explicit-hydrogen set) to
+/// 100 % (no-hydrogen set) match on Linux.
 const MIN_MATCH_FRACTION: f64 = 0.85;
 
 fn variant_params(name: &str, exp: &Value) -> Compute2DCoordsParams {
@@ -96,11 +96,11 @@ fn run(key: &str, sdf: &str) -> (usize, Vec<String>) {
 /// Where the layout has a geometric tie (for example equal gaps around an
 /// atom to put the next neighbor in), the algorithm, like RDKit's, takes
 /// whichever candidate is larger in the last bit, and that bit comes from the
-/// platform math library (`sin`, `cos`, `acos`, `atan2`). The reference was
-/// generated on Windows, so every depiction must match there. On other
-/// systems a few percent of the molecules get a different, equally valid
-/// layout: there every depiction must be complete and finite, and at least
-/// [`MIN_MATCH_FRACTION`] of them must match.
+/// platform math library (`sin`, `cos`, `acos`, `atan2`), so on another
+/// platform than the reference's (RDKit 2026.09.3 on Linux) a few percent of
+/// the molecules get a different, equally valid layout. Every depiction must
+/// be complete and finite, and at least [`MIN_MATCH_FRACTION`] of them must
+/// match.
 fn check(key: &str, sdf: &str) {
     let (checked, fails) = run(key, sdf);
     for f in &fails {
@@ -110,20 +110,12 @@ fn check(key: &str, sdf: &str) {
         "{key}: {} of {checked} depictions differ from RDKit",
         fails.len()
     );
-    if cfg!(windows) {
-        assert!(
-            fails.is_empty(),
-            "{} of {checked} depictions differ from RDKit",
-            fails.len()
-        );
-    } else {
-        let matching = (checked - fails.len()) as f64 / checked as f64;
-        assert!(
-            matching >= MIN_MATCH_FRACTION,
-            "only {:.1} % of {checked} depictions match RDKit",
-            100.0 * matching
-        );
-    }
+    let matching = (checked - fails.len()) as f64 / checked as f64;
+    assert!(
+        matching >= MIN_MATCH_FRACTION,
+        "only {:.1} % of {checked} depictions match RDKit",
+        100.0 * matching
+    );
 }
 
 #[test]

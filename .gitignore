@@ -3,3 +3,6 @@
 /tools/mace/.venv/
 /models/
 /libtorch-2.15.0-cpu/
+/tools/rdkit_fuzz/.venv/
+/tools/rdkit_fuzz/results/
+/tools/rdkit_fuzz/__pycache__/

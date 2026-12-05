@@ -13,6 +13,7 @@ use super::MmffBuilder;
 use super::terms::*;
 use super::typer::{MmffMolProperties, is_double_zero};
 use crate::core::{BondOrder, Hybridization, Molecule};
+use crate::error::Result;
 use crate::ff::ContribForceField;
 use crate::ff::utils::BondDistances;
 
@@ -59,7 +60,7 @@ pub(crate) fn add_mmff_terms(
     props: &MmffMolProperties,
     coords: &[[f64; 3]],
     opts: &MmffBuilder,
-) {
+) -> Result<()> {
     let mol = &props.tm.mol;
     let n = mol.num_atoms();
     let params = props.params;
@@ -176,7 +177,7 @@ pub(crate) fn add_mmff_terms(
                 if b2 == bond || b2 == b1 || i4 == i1 {
                     continue;
                 }
-                if let Some((_, p)) = props.torsion_params(i1, i2, i3, i4) {
+                if let Some((_, p)) = props.torsion_params(i1, i2, i3, i4)? {
                     tors.add_term(i1, i2, i3, i4, p.v1, p.v2, p.v3);
                 }
             }
@@ -261,4 +262,5 @@ pub(crate) fn add_mmff_terms(
             ff.add_contrib(Box::new(nb));
         }
     }
+    Ok(())
 }

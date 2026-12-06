@@ -495,6 +495,10 @@ impl ForceField for FastForceField {
             nb.on_accepted_step(pos);
         }
     }
+    fn max_point_step(&self) -> Option<f64> {
+        // only opaque contribs (e.g. MACE) can carry a limit
+        self.opaque_src.as_ref().and_then(|s| s.max_point_step())
+    }
 }
 
 // ---------------------------------------------------------------------------

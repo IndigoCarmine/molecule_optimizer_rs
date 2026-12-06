@@ -162,6 +162,13 @@ impl ForceField for CompositeForceField {
     fn on_accepted_step(&self, pos: &[f64]) {
         self.base.on_accepted_step(pos)
     }
+    fn max_point_step(&self) -> Option<f64> {
+        self.extra
+            .iter()
+            .fold(self.base.max_point_step(), |acc, c| {
+                crate::ff::min_point_step(acc, c.max_point_step())
+            })
+    }
 }
 
 /// `dE/d(global)` summed over the custom contribs in `contribs`.

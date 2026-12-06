@@ -14,7 +14,7 @@ use molecule_optimizer_rs::core::cell::UnitCell;
 use molecule_optimizer_rs::ff::{ForceField, ForceFieldBuilder};
 use molecule_optimizer_rs::io::read_molfile;
 use molecule_optimizer_rs::ml::mace::{EV_TO_KCAL_PER_MOL, MaceBuilder, MaceModel, MaceOptions};
-use molecule_optimizer_rs::optim::MinimizeStatus;
+use molecule_optimizer_rs::optim::{Algorithm, MinimizeStatus};
 use molecule_optimizer_rs::{Atom, Molecule};
 use rayon::prelude::*;
 use std::path::PathBuf;
@@ -320,6 +320,57 @@ fn optimize_butane() {
     let res = calc::optimize::optimize(&mol, &builder, &opts).unwrap();
     assert_eq!(res.status, MinimizeStatus::Converged);
     assert!(res.energy < e_start);
+}
+
+/// Oxazole from an ETKDG structure (found by `tools/mace_fuzz`). Without a
+/// per-atom step limit the first BFGS line search (RDKit step control only)
+/// jumped into MACE-OFF's short-range hole and "converged" at about
+/// -3e15 kcal/mol. mace-torch + ASE BFGS from the same start: -873.174085.
+const OXAZOLE: &str = "c1cocn1
+     RDKit          3D
+
+  8  8  0  0  0  0  0  0  0  0999 V2000
+   -0.6177    0.7135   -0.4328 C   0  0  0  0  0  0  0  0  0  0  0  0
+   -0.8543   -0.3639    0.4079 C   0  0  0  0  0  0  0  0  0  0  0  0
+    0.3014   -0.9393    0.6517 O   0  0  0  0  0  0  0  0  0  0  0  0
+    1.2853   -0.3255    0.0368 C   0  0  0  0  0  0  0  0  0  0  0  0
+    0.7289    0.7125   -0.6476 N   0  0  0  0  0  0  0  0  0  0  0  0
+   -1.3493    1.4056   -0.8314 H   0  0  0  0  0  0  0  0  0  0  0  0
+   -1.8389   -0.6265    0.7612 H   0  0  0  0  0  0  0  0  0  0  0  0
+    2.3446   -0.5763    0.0541 H   0  0  0  0  0  0  0  0  0  0  0  0
+  1  2  2  0
+  2  3  1  0
+  3  4  1  0
+  4  5  2  0
+  5  1  1  0
+  1  6  1  0
+  2  7  1  0
+  4  8  1  0
+M  END
+";
+
+#[test]
+fn step_limit_keeps_atoms_apart() {
+    let m = model_or_skip!();
+    let mol = read_molfile(OXAZOLE).unwrap();
+    let mut opts = OptimizeOptions::default();
+    opts.minimize.max_iters = 10000;
+    opts.minimize.force_tol = 1e-7;
+    for algorithm in [Algorithm::Bfgs, Algorithm::Lbfgs(10)] {
+        opts.minimize.algorithm = algorithm;
+        let res = calc::optimize::optimize(&mol, &MaceBuilder::new(m.clone()), &opts).unwrap();
+        assert_eq!(res.status, MinimizeStatus::Converged, "{algorithm:?}");
+        assert!(
+            (res.energy - -873.174085).abs() < 1e-3,
+            "{algorithm:?}: {}",
+            res.energy
+        );
+    }
+    // the limit is what prevents the collapse
+    opts.minimize.algorithm = Algorithm::Bfgs;
+    let builder = MaceBuilder::new(m.clone()).with_max_point_step(None);
+    let res = calc::optimize::optimize(&mol, &builder, &opts).unwrap();
+    assert!(res.energy < -1e6, "{}", res.energy);
 }
 
 /// Relaxed dihedral scan (the geometry is preset rigidly before each

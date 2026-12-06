@@ -104,6 +104,12 @@ pub trait Contrib: Send + Sync {
     /// [`utils::shrink_vec`]). [`ContribForceField::add_contrib`] calls it.
     /// Default: nothing.
     fn shrink_to_fit(&mut self) {}
+    /// Largest distance (in coordinate units, Å) any single point may move
+    /// in one minimizer step for this term to stay meaningful, or `None`
+    /// (default) for no limit. See [`ForceField::max_point_step`].
+    fn max_point_step(&self) -> Option<f64> {
+        None
+    }
 }
 
 /// Terms of one type evaluated as one contrib, without dynamic dispatch or
@@ -207,6 +213,25 @@ pub trait ForceField: Send + Sync {
     /// Called by the minimizers after each accepted step (e.g. to update
     /// neighbor lists). Default: nothing.
     fn on_accepted_step(&self, _pos: &[f64]) {}
+    /// Largest distance any single point may move in one BFGS / L-BFGS line
+    /// search (the trial step is scaled down to it, like ASE's `maxstep`),
+    /// or `None` (default) for RDKit's behavior (only the overall step
+    /// length is capped, very loosely). Potentials without a short-range
+    /// repulsion, such as MACE, set it: one long step can otherwise put
+    /// atoms on top of each other, where such a model reports an
+    /// unphysically low energy that the line search accepts.
+    fn max_point_step(&self) -> Option<f64> {
+        None
+    }
+}
+
+/// The tighter of two [`ForceField::max_point_step`] limits.
+pub fn min_point_step(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (x, None) => x,
+        (None, y) => y,
+    }
 }
 
 impl<T: ForceField + ?Sized> ForceField for Box<T> {
@@ -231,6 +256,9 @@ impl<T: ForceField + ?Sized> ForceField for Box<T> {
     fn on_accepted_step(&self, pos: &[f64]) {
         (**self).on_accepted_step(pos)
     }
+    fn max_point_step(&self) -> Option<f64> {
+        (**self).max_point_step()
+    }
 }
 
 impl<T: ForceField + ?Sized> ForceField for Arc<T> {
@@ -254,6 +282,9 @@ impl<T: ForceField + ?Sized> ForceField for Arc<T> {
     }
     fn on_accepted_step(&self, pos: &[f64]) {
         (**self).on_accepted_step(pos)
+    }
+    fn max_point_step(&self) -> Option<f64> {
+        (**self).max_point_step()
     }
 }
 
@@ -540,6 +571,11 @@ impl ForceField for ContribForceField {
     }
     fn fixed_points(&self) -> &[usize] {
         &self.fixed
+    }
+    fn max_point_step(&self) -> Option<f64> {
+        self.contribs
+            .iter()
+            .fold(None, |acc, c| min_point_step(acc, c.max_point_step()))
     }
 }
 

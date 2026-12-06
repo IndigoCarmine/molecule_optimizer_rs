@@ -41,6 +41,7 @@ let res = calc::optimize::optimize(&mol, &builder, &OptimizeOptions::default())?
 - **No model weights ship with this crate.** Each model keeps its own license: MACE-OFF23/24 are under the Academic Software License (no commercial use), so the weights and files converted from them must not be redistributed with this crate.
 - Building and running need only libtorch 2.15.0 (the standalone C++ distribution from pytorch.org; set `LIBTORCH` and put its `lib` directory on the DLL / library path), no Python. Python is used once per model, to convert it. `torch-sys` comes from `third_party/torch-sys` through `[patch.crates-io]`: a copy of 0.27.0 with the fix MSVC needs (see `third_party/torch-sys/PATCHED.md`).
 - Quick start: the `mace-download` feature lets the torch-sys build script download libtorch (CPU) into `target/`, so `cargo run --release --features mace-download --example mace_optimize` needs no `LIBTORCH` or `PATH` setup.
+- Random molecules: `tools/mace_fuzz` (the MACE counterpart of `tools/rdkit_fuzz`) minimizes random molecules with mace-torch + ASE and with this crate from the same start and compares single-point and minimized energies (`cd tools/mace_fuzz && uv run fuzz.py`).
 - Setup, file format and caveats: `docs/mace-notes.md`.
 
 ## Usage

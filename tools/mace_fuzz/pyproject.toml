@@ -1,0 +1,24 @@
+[project]
+name = "mace-fuzz"
+version = "0.1.0"
+description = "Random-molecule comparison of mace-torch (ASE) and molecule_optimizer_rs MACE energies / minimizations."
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    # Same torch as tools/mace (tch 0.27 -> libtorch 2.15.0).
+    "torch==2.15.0",
+    "mace-torch",
+    "ase",
+    "numpy",
+    "rdkit>=2026.9.3",
+]
+
+[tool.uv]
+package = false
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }

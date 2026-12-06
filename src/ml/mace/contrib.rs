@@ -17,6 +17,7 @@ pub struct MaceContrib {
     cell: Option<UnitCell>,
     /// `Σ E0` of the atoms (eV), subtracted from the model's total energy.
     reference_ev: f64,
+    max_point_step: Option<f64>,
 }
 
 impl MaceContrib {
@@ -27,7 +28,14 @@ impl MaceContrib {
             node_index,
             cell,
             reference_ev,
+            max_point_step: None,
         }
+    }
+
+    /// See [`super::MaceBuilder::with_max_point_step`].
+    pub fn with_max_point_step(mut self, step: Option<f64>) -> Self {
+        self.max_point_step = step;
+        self
     }
 
     fn eval(&self, pos: &[f64], forces: bool) -> super::MacePrediction {
@@ -61,5 +69,9 @@ impl Contrib for MaceContrib {
 
     fn label(&self) -> &'static str {
         "MACE"
+    }
+
+    fn max_point_step(&self) -> Option<f64> {
+        self.max_point_step
     }
 }

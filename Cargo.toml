@@ -73,3 +73,7 @@ torch-sys = { path = "third_party/torch-sys" }
 [[example]]
 name = "mace_optimize"
 required-features = ["mace"]
+
+[[example]]
+name = "mace_compare"
+required-features = ["mace"]

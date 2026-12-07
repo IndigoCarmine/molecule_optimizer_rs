@@ -6,3 +6,7 @@
 /tools/rdkit_fuzz/.venv/
 /tools/rdkit_fuzz/results/
 /tools/rdkit_fuzz/__pycache__/
+/tools/mace_fuzz/.venv/
+/tools/mace_fuzz/results*/
+/tools/mace_fuzz/results.log
+/tools/mace_fuzz/__pycache__/

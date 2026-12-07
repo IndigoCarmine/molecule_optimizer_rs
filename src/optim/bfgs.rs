@@ -42,6 +42,12 @@ fn calc_grad(ff: &dyn ForceField, pos: &[f64], grad: &mut [f64], scaling: bool) 
 
 /// Returns `(resCode, newVal)`; `new_pt` receives the new point.
 /// resCode: 0 success, 1 step too small, -1 bad direction.
+///
+/// `point_step = Some((d, cap))` (from [`ForceField::max_point_step`], `d`
+/// the dimension of a point) additionally scales `dir` so that no point
+/// moves farther than `cap` (not part of RDKit; `None` keeps RDKit's
+/// behavior exactly).
+#[allow(clippy::too_many_arguments)]
 fn linear_search(
     ff: &dyn ForceField,
     old_pt: &[f64],
@@ -50,6 +56,7 @@ fn linear_search(
     dir: &mut [f64],
     new_pt: &mut [f64],
     max_step: f64,
+    point_step: Option<(usize, f64)>,
 ) -> (i32, f64) {
     let dim = old_pt.len();
     let mut new_val = old_val;
@@ -57,6 +64,18 @@ fn linear_search(
     if sum > max_step {
         for d in dir.iter_mut() {
             *d *= max_step / sum;
+        }
+    }
+    if let Some((pd, cap)) = point_step {
+        let longest = dir
+            .chunks(pd)
+            .map(|c| c.iter().map(|d| d * d).sum::<f64>())
+            .fold(0.0, f64::max)
+            .sqrt();
+        if longest > cap {
+            for d in dir.iter_mut() {
+                *d *= cap / longest;
+            }
         }
     }
     let slope: f64 = dir.iter().zip(grad).map(|(d, g)| d * g).sum();
@@ -557,6 +576,13 @@ impl BfgsWork {
 /// ([`fused_pass`]); the new direction `-H'·grad` is formed from `H·grad`
 /// and the rank-2 update terms. Results agree with RDKit to rounding.
 ///
+/// `(point dimension, cap)` for [`linear_search`] from the force field's hint.
+fn point_step_limit(ff: &dyn ForceField) -> Option<(usize, f64)> {
+    ff.max_point_step()
+        .filter(|c| c.is_finite() && *c > 0.0)
+        .map(|c| (ff.dimension().max(1), c))
+}
+
 /// With `opts.force_tol <= 0` it runs in endless mode (see
 /// [`MinimizeOptions::force_tol`]): no convergence test, no iteration
 /// limit, and a stalled line search resets the inverse Hessian to identity
@@ -605,11 +631,12 @@ pub(crate) fn minimize_bfgs_impl(
         sum += pos[i] * pos[i];
     }
     let max_step = MAXSTEP * sum.sqrt().max(dim as f64);
+    let point_step = point_step_limit(ff);
     let mut func_val = fp;
     let max_iters = if endless { usize::MAX } else { opts.max_iters };
     let mut stalled = false;
     for iter in 1..=max_iters {
-        let (status, fv) = linear_search(ff, pos, fp, grad, xi, new_pos, max_step);
+        let (status, fv) = linear_search(ff, pos, fp, grad, xi, new_pos, max_step, point_step);
         func_val = fv;
         if status < 0 {
             if endless {
@@ -850,11 +877,12 @@ pub(crate) fn minimize_lbfgs_impl(
     }
     let sum: f64 = pos.iter().map(|p| p * p).sum();
     let max_step = MAXSTEP * sum.sqrt().max(dim as f64);
+    let point_step = point_step_limit(ff);
     let mut alpha = vec![0.0; m];
     let max_iters = if endless { usize::MAX } else { opts.max_iters };
     let mut stalled = false;
     for iter in 1..=max_iters {
-        let (status, fv) = linear_search(ff, pos, fp, grad, xi, new_pos, max_step);
+        let (status, fv) = linear_search(ff, pos, fp, grad, xi, new_pos, max_step, point_step);
         if status < 0 {
             if endless {
                 // bad direction: restart from steepest descent

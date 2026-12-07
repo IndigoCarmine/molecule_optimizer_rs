@@ -258,11 +258,29 @@ impl MaceModel {
 #[derive(Debug, Clone)]
 pub struct MaceBuilder {
     model: MaceModel,
+    max_point_step: Option<f64>,
 }
+
+/// Default [`MaceBuilder::with_max_point_step`]: 0.2 Å, ASE's `maxstep`.
+pub const DEFAULT_MAX_POINT_STEP: f64 = 0.2;
 
 impl MaceBuilder {
     pub fn new(model: MaceModel) -> Self {
-        MaceBuilder { model }
+        MaceBuilder {
+            model,
+            max_point_step: Some(DEFAULT_MAX_POINT_STEP),
+        }
+    }
+
+    /// Largest distance (Å) an atom may move in one BFGS / L-BFGS step
+    /// ([`crate::ff::ForceField::max_point_step`]); default
+    /// [`DEFAULT_MAX_POINT_STEP`]. MACE has no short-range repulsion, so
+    /// without a limit one long step can put atoms on top of each other,
+    /// where the model reports an enormous negative energy. `None` removes
+    /// the limit (RDKit's step control only).
+    pub fn with_max_point_step(mut self, step: Option<f64>) -> Self {
+        self.max_point_step = step;
+        self
     }
 
     pub fn model(&self) -> &MaceModel {
@@ -294,11 +312,10 @@ impl ForceFieldBuilder for MaceBuilder {
         let z: Vec<u8> = mol.atoms().iter().map(|a| a.atomic_num).collect();
         let node_index = self.model.node_indices(&z)?;
         let mut ff = ContribForceField::new(mol.num_atoms(), 3);
-        ff.add_contrib(Box::new(MaceContrib::new(
-            self.model.clone(),
-            node_index,
-            mol.cell,
-        )));
+        ff.add_contrib(Box::new(
+            MaceContrib::new(self.model.clone(), node_index, mol.cell)
+                .with_max_point_step(self.max_point_step),
+        ));
         ff.add_constraints(&mol.coords, constraints);
         Ok(ff)
     }

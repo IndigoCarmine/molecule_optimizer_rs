@@ -335,7 +335,7 @@ impl FastForceField {
             if e.is_parallel() {
                 // overlap the other terms with the parallel pair chunks
                 let mut nb_acc = 0.0;
-                let (_, rest) = e.eval_overlapped::<G, f64>(pos, grad, &mut nb_acc, |g| {
+                let rest = e.accumulate::<G, f64>(pos, grad, &mut nb_acc, |g| {
                     self.eval_segments::<G>(pos, g, false)
                 });
                 return rest + nb_acc;
@@ -378,7 +378,7 @@ impl FastForceField {
                 Segment::Nonbonded => match &self.nb {
                     Nb::None => {}
                     Nb::Exact(e) => {
-                        e.eval_into::<G>(pos, grad, &mut acc);
+                        e.accumulate::<G, ()>(pos, grad, &mut acc, |_| ());
                     }
                     Nb::Other(o) => {
                         acc += if G {

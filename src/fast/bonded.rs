@@ -65,6 +65,11 @@ pub trait Lane:
     fn eq(self, o: f64) -> Self::M;
     fn select(m: Self::M, a: Self, b: Self) -> Self;
     fn any(m: Self::M) -> bool;
+    /// One mask lane per byte, set where the requested flag is present.
+    #[inline(always)]
+    fn flag_mask<const FLAG: u8>(flags: [u8; 4]) -> Self::M {
+        Self::from_fn(|k| f64::from(flags[k] & FLAG)).gt(0.0)
+    }
     /// Applies a scalar function to every lane.
     fn map(self, f: impl Fn(f64) -> f64) -> Self;
     /// Horizontal sum `((l0 + l1) + l2) + l3`.

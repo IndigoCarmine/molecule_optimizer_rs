@@ -206,19 +206,16 @@ fn endless_restart(
 struct PackedSym {
     dim: usize,
     a: Vec<f64>,
+    implicit_identity: bool,
 }
 
 impl PackedSym {
     fn identity(dim: usize) -> Self {
-        let mut h = PackedSym {
+        PackedSym {
             dim,
-            a: vec![0.0; dim * (dim + 1) / 2],
-        };
-        for i in 0..dim {
-            let o = h.row_start(i);
-            h.a[o] = 1.0;
+            a: Vec::new(),
+            implicit_identity: true,
         }
-        h
     }
     /// Offset of `H[i][i]`.
     #[inline(always)]
@@ -226,10 +223,21 @@ impl PackedSym {
         i * self.dim - i * i.saturating_sub(1) / 2
     }
     fn reset_identity(&mut self) {
-        self.a.fill(0.0);
-        for i in 0..self.dim {
-            let o = self.row_start(i);
-            self.a[o] = 1.0;
+        self.implicit_identity = true;
+    }
+
+    fn materialize(&mut self) {
+        if self.implicit_identity {
+            if self.a.is_empty() {
+                self.a = vec![0.0; self.dim * (self.dim + 1) / 2];
+            } else {
+                self.a.fill(0.0);
+            }
+            for i in 0..self.dim {
+                let o = self.row_start(i);
+                self.a[o] = 1.0;
+            }
+            self.implicit_identity = false;
         }
     }
 }
@@ -357,16 +365,22 @@ fn fused_pass(
     ob: &mut [f64],
 ) {
     let dim = h.dim;
-    assert!(
-        a.len() == dim
-            && b.len() == dim
-            && oa.len() == dim
-            && ob.len() == dim
-            && h.a.len() == dim * (dim + 1) / 2
-    );
+    assert!(a.len() == dim && b.len() == dim && oa.len() == dim && ob.len() == dim);
     if let Some(u) = upd {
         assert!(u.xi.len() == dim && u.hd.len() == dim && u.w.len() == dim);
     }
+    // The first pass and a pass after a restart often only multiply by
+    // identity. Keep the normal traversal for nonfinite input (0 × Inf, etc.).
+    if h.implicit_identity && upd.is_none() && a.iter().chain(b).all(|x| x.is_finite()) {
+        for (out, &x) in oa.iter_mut().zip(a) {
+            *out = x + 0.0;
+        }
+        for (out, &x) in ob.iter_mut().zip(b) {
+            *out = x + 0.0;
+        }
+        return;
+    }
+    h.materialize();
     oa.fill(0.0);
     ob.fill(0.0);
     #[cfg(target_arch = "x86_64")]
@@ -613,7 +627,7 @@ pub(crate) fn minimize_bfgs_impl(
         mut dgrad,
         mut hess_dgrad,
         mut xi,
-        new_pos,
+        mut new_pos,
         hess_grad,
         mut up_xi,
         mut up_hd,
@@ -727,6 +741,9 @@ pub(crate) fn minimize_bfgs_impl(
                 grad_rms: 0.0,
             };
         }
+        if iter == max_iters {
+            break;
+        }
         // apply the previous update; `H·dgrad` and `H·grad` in the same sweep
         let upd = pending.map(|fac| Update {
             xi: up_xi,
@@ -775,7 +792,7 @@ pub(crate) fn minimize_bfgs_impl(
             }
             pending = None;
         }
-        xi.copy_from_slice(new_pos);
+        std::mem::swap(&mut xi, &mut new_pos);
     }
     MinimizeResult {
         status: MinimizeStatus::MaxIterations,
@@ -864,11 +881,17 @@ pub(crate) fn minimize_lbfgs_impl(
     observer: &mut dyn Observer,
 ) -> MinimizeResult {
     let dim = pos.len();
-    let m = m.max(1);
+    // A finite run can retain at most one correction per continuing iteration.
+    let m = if endless {
+        m.max(1)
+    } else {
+        m.max(1).min(opts.max_iters.saturating_sub(1))
+    };
     let scaling = opts.rdkit_grad_scaling;
-    let mut work = BfgsWork::new(dim, 6);
-    let [grad, new_pos, xi, s, y, q] = work.split::<6>();
+    let mut work = BfgsWork::new(dim, 5);
+    let [grad, new_pos, xi, s, y] = work.split::<5>();
     let mut hist = LbfgsHistory::new(dim, m);
+    let mut gamma = 1.0;
 
     let mut fp = ff.energy(pos);
     calc_grad(ff, pos, grad, scaling);
@@ -971,43 +994,45 @@ pub(crate) fn minimize_lbfgs_impl(
                 grad_rms: 0.0,
             };
         }
-        for (yi, g) in y.iter_mut().zip(grad.iter()) {
-            *yi = g - *yi;
+        if iter == max_iters {
+            break;
         }
-        let sy = dot(s, y);
+        let (mut sy, mut yy) = (0.0, 0.0);
+        for ((yi, &g), &si) in y.iter_mut().zip(grad.iter()).zip(s.iter()) {
+            *yi = g - *yi;
+            sy += si * *yi;
+            yy += *yi * *yi;
+        }
         if sy > 1e-12 {
             let slot = hist.push_slot();
             hist.s[slot * dim..(slot + 1) * dim].copy_from_slice(s);
             hist.y[slot * dim..(slot + 1) * dim].copy_from_slice(y);
-            hist.rho[slot] = 1.0 / sy;
+            let rho = 1.0 / sy;
+            hist.rho[slot] = rho;
+            gamma = 1.0 / (rho * yy);
         }
         // two-loop recursion
-        q.copy_from_slice(grad);
+        xi.copy_from_slice(grad);
         let k = hist.len;
         for idx in (0..k).rev() {
             let sl = hist.slot(idx);
-            let a = hist.rho[sl] * dot(hist.s(sl), q);
+            let a = hist.rho[sl] * dot(hist.s(sl), xi);
             alpha[idx] = a;
-            for (qi, yi) in q.iter_mut().zip(hist.y(sl)) {
-                *qi -= a * yi;
+            for (x, yi) in xi.iter_mut().zip(hist.y(sl)) {
+                *x -= a * yi;
             }
         }
         if k > 0 {
-            let sl = hist.slot(k - 1);
-            let yy: f64 = hist.y(sl).iter().map(|v| v * v).sum();
-            let gamma = 1.0 / (hist.rho[sl] * yy);
-            q.iter_mut().for_each(|v| *v *= gamma);
+            xi.iter_mut().for_each(|x| *x *= gamma);
         }
         for idx in 0..k {
             let sl = hist.slot(idx);
-            let b = hist.rho[sl] * dot(hist.y(sl), q);
-            for (qi, si) in q.iter_mut().zip(hist.s(sl)) {
-                *qi += (alpha[idx] - b) * si;
+            let b = hist.rho[sl] * dot(hist.y(sl), xi);
+            for (x, si) in xi.iter_mut().zip(hist.s(sl)) {
+                *x += (alpha[idx] - b) * si;
             }
         }
-        for (x, v) in xi.iter_mut().zip(q.iter()) {
-            *x = -v;
-        }
+        xi.iter_mut().for_each(|x| *x = -*x);
     }
     MinimizeResult {
         status: MinimizeStatus::MaxIterations,
@@ -1020,7 +1045,34 @@ pub(crate) fn minimize_lbfgs_impl(
 #[cfg(test)]
 mod tests {
     use super::super::*;
+    use super::{PackedSym, Update, fused_pass};
     use crate::ff::{Contrib, ContribForceField};
+
+    #[test]
+    fn inverse_hessian_materializes_on_update() {
+        let mut h = PackedSym::identity(3);
+        let a = [1.0, 2.0, 3.0];
+        let b = [4.0, 5.0, 6.0];
+        let (mut oa, mut ob) = ([0.0; 3], [0.0; 3]);
+        fused_pass(&mut h, None, &a, &b, &mut oa, &mut ob);
+        assert!(h.a.is_empty());
+        assert_eq!((oa, ob), (a, b));
+
+        let update = Update {
+            xi: &[1.0, 0.0, 0.0],
+            hd: &[0.0; 3],
+            w: &[1.0, 0.0, 0.0],
+            fac: 1.0,
+        };
+        fused_pass(&mut h, Some(&update), &a, &b, &mut oa, &mut ob);
+        assert_eq!((oa, ob), ([2.0, 2.0, 3.0], [8.0, 5.0, 6.0]));
+
+        h.reset_identity();
+        fused_pass(&mut h, None, &a, &b, &mut oa, &mut ob);
+        assert_eq!((oa, ob), (a, b));
+        fused_pass(&mut h, Some(&update), &a, &b, &mut oa, &mut ob);
+        assert_eq!((oa, ob), ([2.0, 2.0, 3.0], [8.0, 5.0, 6.0]));
+    }
 
     struct Rosen;
     impl Contrib for Rosen {
@@ -1032,6 +1084,27 @@ mod tests {
             g[1] += 200.0 * (p[1] - p[0] * p[0]);
             g[2] += 2.0 * p[2];
         }
+    }
+
+    #[test]
+    fn lbfgs_history_is_bounded_by_iteration_limit() {
+        let mut ff = ContribForceField::new(1, 3);
+        ff.add_contrib(Box::new(Rosen));
+        let mut small = [-1.2, 1.0, 0.5];
+        let mut large = small;
+        let mut opts = MinimizeOptions {
+            max_iters: 2,
+            algorithm: Algorithm::Lbfgs(1),
+            ..Default::default()
+        };
+        let a = minimize(&ff, &mut small, &opts, &mut NoObserver);
+        opts.algorithm = Algorithm::Lbfgs(usize::MAX);
+        let b = minimize(&ff, &mut large, &opts, &mut NoObserver);
+        assert_eq!(a.iterations, 2);
+        assert_eq!(a.status, b.status);
+        assert_eq!(a.iterations, b.iterations);
+        assert_eq!(a.energy, b.energy);
+        assert_eq!(small, large);
     }
 
     #[test]

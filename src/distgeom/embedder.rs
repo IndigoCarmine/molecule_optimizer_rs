@@ -15,7 +15,7 @@ use super::bounds::BoundsMatrix;
 use super::bounds_builder::{TopolOptions, collect_bonds_and_angles, set_topol_bounds};
 use super::contribs::calc_chiral_volume;
 use super::dg_utils::{
-    SymmMatrix, compute_initial_coords, compute_random_coords, pick_random_dist_mat,
+    SymmMatrix, compute_initial_coords_in_place, compute_random_coords, pick_random_dist_mat,
 };
 use super::force_fields::*;
 use super::point::{P3, compute_dihedral_angle};
@@ -539,25 +539,30 @@ pub fn embed_points(
         unseeded_source()
     };
     let mut pos = vec![0.0; n * dim];
-    let mut dist_mat = SymmMatrix::new(n, 0.0);
+    let mut dist_mat = (!p.use_random_coords).then(|| SymmMatrix::new(n, 0.0));
     for _ in 0..max_iters {
-        let got = if p.use_random_coords {
-            let bs = if p.box_size_mult > 0.0 {
-                5.0 * p.box_size_mult
-            } else {
-                -p.box_size_mult
-            };
-            compute_random_coords(&mut pos, bs, &mut rng)
-        } else {
-            pick_random_dist_mat(&f.bounds, &mut dist_mat, &mut rng);
-            compute_initial_coords(
-                &dist_mat,
+        let got = if let Some(dist_mat) = &mut dist_mat {
+            // Sampling overwrites the off-diagonal entries. Restore the
+            // diagonal after the previous attempt's in-place eigensolve.
+            for i in 0..n {
+                dist_mat.set(i, i, 0.0);
+            }
+            pick_random_dist_mat(&f.bounds, dist_mat, &mut rng);
+            compute_initial_coords_in_place(
+                dist_mat,
                 &mut pos,
                 dim,
                 &mut rng,
                 p.rand_neg_eig,
                 p.num_zero_fail,
             )
+        } else {
+            let bs = if p.box_size_mult > 0.0 {
+                5.0 * p.box_size_mult
+            } else {
+                -p.box_size_mult
+            };
+            compute_random_coords(&mut pos, bs, &mut rng)
         };
         if !got {
             continue;

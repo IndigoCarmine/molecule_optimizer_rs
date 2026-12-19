@@ -485,7 +485,7 @@ impl ExactNonbonded {
     /// then electrostatics, as the reference contribs do); returns the
     /// separate (vdW, electrostatic) sums.
     #[inline(always)]
-    fn eval_rows<L: Lane, const G: bool, const SPLIT: bool>(
+    fn eval_rows<L: Lane, const G: bool, const E: bool, const SPLIT: bool>(
         &self,
         pos: &[f64],
         grad: &mut [f64],
@@ -515,44 +515,53 @@ impl ExactNonbonded {
             // never be -0.0, so adding them is bitwise neutral.
             while t + L::N <= e {
                 let (v, el) = unsafe { self.mmff_block::<L, G>(pos, grad, t) };
-                v.write(&mut lv);
-                el.write(&mut le);
-                for k in 0..L::N {
-                    *acc += lv[k];
-                    *acc += le[k];
-                    if SPLIT {
-                        ev += lv[k];
-                        ee += le[k];
+                if E {
+                    v.write(&mut lv);
+                    el.write(&mut le);
+                    for k in 0..L::N {
+                        *acc += lv[k];
+                        *acc += le[k];
+                        if SPLIT {
+                            ev += lv[k];
+                            ee += le[k];
+                        }
                     }
                 }
                 t += L::N;
             }
             while t < e {
                 let (v, el) = unsafe { self.mmff_block::<f64, G>(pos, grad, t) };
-                *acc += v;
-                *acc += el;
-                if SPLIT {
-                    ev += v;
-                    ee += el;
+                if E {
+                    *acc += v;
+                    *acc += el;
+                    if SPLIT {
+                        ev += v;
+                        ee += el;
+                    }
                 }
                 t += 1;
             }
         } else {
             while t + L::N <= e {
-                unsafe { self.uff_block::<L, G>(pos, grad, t) }.write(&mut lv);
-                for x in &lv[..L::N] {
-                    *acc += *x;
-                    if SPLIT {
-                        ev += *x;
+                let v = unsafe { self.uff_block::<L, G>(pos, grad, t) };
+                if E {
+                    v.write(&mut lv);
+                    for x in &lv[..L::N] {
+                        *acc += *x;
+                        if SPLIT {
+                            ev += *x;
+                        }
                     }
                 }
                 t += L::N;
             }
             while t < e {
                 let x = unsafe { self.uff_block::<f64, G>(pos, grad, t) };
-                *acc += x;
-                if SPLIT {
-                    ev += x;
+                if E {
+                    *acc += x;
+                    if SPLIT {
+                        ev += x;
+                    }
                 }
                 t += 1;
             }
@@ -560,7 +569,7 @@ impl ExactNonbonded {
         (ev, ee)
     }
 
-    fn eval_rows_dispatch<const G: bool, const SPLIT: bool>(
+    fn eval_rows_dispatch<const G: bool, const E: bool, const SPLIT: bool>(
         &self,
         pos: &[f64],
         grad: &mut [f64],
@@ -568,24 +577,24 @@ impl ExactNonbonded {
         acc: &mut f64,
     ) -> (f64, f64) {
         if !self.simd {
-            return self.eval_rows::<f64, G, SPLIT>(pos, grad, rows, acc);
+            return self.eval_rows::<f64, G, E, SPLIT>(pos, grad, rows, acc);
         }
         #[cfg(target_arch = "x86_64")]
         if super::avx::available() {
             #[target_feature(enable = "avx")]
-            unsafe fn avx<const G: bool, const SPLIT: bool>(
+            unsafe fn avx<const G: bool, const E: bool, const SPLIT: bool>(
                 nb: &ExactNonbonded,
                 pos: &[f64],
                 grad: &mut [f64],
                 rows: Range<usize>,
                 acc: &mut f64,
             ) -> (f64, f64) {
-                nb.eval_rows::<super::avx::A4, G, SPLIT>(pos, grad, rows, acc)
+                nb.eval_rows::<super::avx::A4, G, E, SPLIT>(pos, grad, rows, acc)
             }
             // SAFETY: the CPU supports AVX (checked above).
-            return unsafe { avx::<G, SPLIT>(self, pos, grad, rows, acc) };
+            return unsafe { avx::<G, E, SPLIT>(self, pos, grad, rows, acc) };
         }
-        self.eval_rows::<V4, G, SPLIT>(pos, grad, rows, acc)
+        self.eval_rows::<V4, G, E, SPLIT>(pos, grad, rows, acc)
     }
 
     /// Evaluates all pairs, adds the energy to the running total `acc` in
@@ -617,21 +626,21 @@ impl ExactNonbonded {
         acc: &mut f64,
         other: impl FnOnce(&mut [f64]) -> R + Send,
     ) -> (NonbondedEnergy, R) {
-        self.eval_with::<G, true, R>(pos, grad, acc, other)
+        self.eval_with::<G, true, true, R>(pos, grad, acc, other)
     }
 
-    /// Adds only the combined energy, preserving the same pair order.
-    pub(super) fn accumulate<const G: bool, R: Send>(
+    /// When requested, adds the combined energy in the same pair order.
+    pub(super) fn accumulate<const G: bool, const E: bool, R: Send>(
         &self,
         pos: &[f64],
         grad: &mut [f64],
         acc: &mut f64,
         other: impl FnOnce(&mut [f64]) -> R + Send,
     ) -> R {
-        self.eval_with::<G, false, R>(pos, grad, acc, other).1
+        self.eval_with::<G, E, false, R>(pos, grad, acc, other).1
     }
 
-    fn eval_with<const G: bool, const SPLIT: bool, R: Send>(
+    fn eval_with<const G: bool, const E: bool, const SPLIT: bool, R: Send>(
         &self,
         pos: &[f64],
         grad: &mut [f64],
@@ -639,13 +648,14 @@ impl ExactNonbonded {
         other: impl FnOnce(&mut [f64]) -> R + Send,
     ) -> (NonbondedEnergy, R) {
         if self.chunks.is_empty() {
-            let (v, e) = if self.mmff {
+            let (v, e) = if E && self.mmff {
                 let mut local = 0.0;
-                let r = self.eval_rows_dispatch::<G, SPLIT>(pos, grad, 0..self.n_atoms, &mut local);
+                let r =
+                    self.eval_rows_dispatch::<G, E, SPLIT>(pos, grad, 0..self.n_atoms, &mut local);
                 *acc += local;
                 r
             } else {
-                self.eval_rows_dispatch::<G, SPLIT>(pos, grad, 0..self.n_atoms, acc)
+                self.eval_rows_dispatch::<G, E, SPLIT>(pos, grad, 0..self.n_atoms, acc)
             };
             return (
                 NonbondedEnergy {
@@ -668,13 +678,15 @@ impl ExactNonbonded {
                             .for_each(|((buf, en), ch)| {
                                 buf[3 * ch.lo..].fill(0.0);
                                 let mut c = 0.0;
-                                let (v, e) = self.eval_rows_dispatch::<true, SPLIT>(
+                                let (v, e) = self.eval_rows_dispatch::<true, E, SPLIT>(
                                     pos,
                                     buf,
                                     ch.rows.clone(),
                                     &mut c,
                                 );
-                                *en = [c, v, e];
+                                if E {
+                                    *en = [c, v, e];
+                                }
                             })
                     },
                 );
@@ -702,7 +714,7 @@ impl ExactNonbonded {
                             .zip(self.chunks.par_iter())
                             .for_each(|(en, ch)| {
                                 let mut c = 0.0;
-                                let (v, e) = self.eval_rows_dispatch::<false, SPLIT>(
+                                let (v, e) = self.eval_rows_dispatch::<false, E, SPLIT>(
                                     pos,
                                     &mut [],
                                     ch.rows.clone(),
@@ -715,15 +727,17 @@ impl ExactNonbonded {
                 r
             };
             let mut out = NonbondedEnergy::default();
-            let mut local = 0.0;
-            for en in energies.iter() {
-                local += en[0];
-                if SPLIT {
-                    out.vdw += en[1];
-                    out.electrostatic += en[2];
+            if E {
+                let mut local = 0.0;
+                for en in energies.iter() {
+                    local += en[0];
+                    if SPLIT {
+                        out.vdw += en[1];
+                        out.electrostatic += en[2];
+                    }
                 }
+                *acc += local;
             }
-            *acc += local;
             (out, r)
         })
     }

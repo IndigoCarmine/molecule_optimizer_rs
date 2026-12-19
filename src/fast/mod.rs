@@ -330,28 +330,33 @@ impl FastForceField {
     /// [`ContribForceField`]'s serial evaluation, whose summation and scatter
     /// order it reproduces); with a parallel plan the bonded tables are
     /// evaluated first in fixed chunks.
-    fn eval<const G: bool>(&self, pos: &[f64], grad: &mut [f64]) -> f64 {
+    fn eval<const G: bool, const E: bool>(&self, pos: &[f64], grad: &mut [f64]) -> f64 {
         if let Nb::Exact(e) = &self.nb {
             if e.is_parallel() {
                 // overlap the other terms with the parallel pair chunks
                 let mut nb_acc = 0.0;
-                let rest = e.accumulate::<G, f64>(pos, grad, &mut nb_acc, |g| {
-                    self.eval_segments::<G>(pos, g, false)
+                let rest = e.accumulate::<G, E, f64>(pos, grad, &mut nb_acc, |g| {
+                    self.eval_segments::<G, E>(pos, g, false)
                 });
                 return rest + nb_acc;
             }
         }
-        self.eval_segments::<G>(pos, grad, true)
+        self.eval_segments::<G, E>(pos, grad, true)
     }
 
     /// Evaluates the segments in order (the nonbonded one only if
     /// `with_nb`).
-    fn eval_segments<const G: bool>(&self, pos: &[f64], grad: &mut [f64], with_nb: bool) -> f64 {
+    fn eval_segments<const G: bool, const E: bool>(
+        &self,
+        pos: &[f64],
+        grad: &mut [f64],
+        with_nb: bool,
+    ) -> f64 {
         let b = &*self.bonded;
         let simd = self.simd;
         let parallel = !b.chunks.is_empty();
         let mut acc = if parallel {
-            self.bonded_parallel::<G>(pos, grad)
+            self.bonded_parallel::<G, E>(pos, grad)
         } else {
             0.0
         };
@@ -359,7 +364,7 @@ impl FastForceField {
             match *seg {
                 Segment::Table(k) => {
                     if !parallel {
-                        b.eval_table::<G>(k, pos, grad, simd, &mut acc);
+                        b.eval_table_with::<G, E>(k, pos, grad, simd, &mut acc);
                     }
                 }
                 Segment::Constraints => self.constraints.eval::<G>(pos, grad, &mut acc),
@@ -378,7 +383,7 @@ impl FastForceField {
                 Segment::Nonbonded => match &self.nb {
                     Nb::None => {}
                     Nb::Exact(e) => {
-                        e.accumulate::<G, ()>(pos, grad, &mut acc, |_| ());
+                        e.accumulate::<G, E, ()>(pos, grad, &mut acc, |_| ());
                     }
                     Nb::Other(o) => {
                         acc += if G {
@@ -394,7 +399,17 @@ impl FastForceField {
         acc
     }
 
-    fn bonded_parallel<const G: bool>(&self, pos: &[f64], grad: &mut [f64]) -> f64 {
+    fn eval_gradient<const E: bool>(&self, pos: &[f64], grad: &mut [f64]) -> f64 {
+        let n3 = 3 * self.n;
+        grad[..n3].fill(0.0);
+        let e = self.eval::<true, E>(pos, grad);
+        for &f in &self.fixed {
+            grad[3 * f..3 * f + 3].fill(0.0);
+        }
+        e
+    }
+
+    fn bonded_parallel<const G: bool, const E: bool>(&self, pos: &[f64], grad: &mut [f64]) -> f64 {
         let b = &*self.bonded;
         let simd = self.simd;
         let len = 3 * self.n;
@@ -403,7 +418,7 @@ impl FastForceField {
             let run = |ch: &Vec<(TableKind, std::ops::Range<usize>)>, buf: &mut [f64]| -> f64 {
                 let mut e = 0.0;
                 for (k, r) in ch {
-                    b.eval::<G>(*k, pos, buf, r.clone(), simd, &mut e);
+                    b.eval_terms::<G, E>(*k, pos, buf, r.clone(), simd, &mut e);
                 }
                 e
             };
@@ -413,7 +428,10 @@ impl FastForceField {
                     .zip(b.chunks.par_iter())
                     .for_each(|((buf, en), ch)| {
                         buf.fill(0.0);
-                        en[0] = run(ch, buf);
+                        let energy = run(ch, buf);
+                        if E {
+                            en[0] = energy;
+                        }
                     });
                 let nc = b.chunks.len();
                 let bufs: &[f64] = bufs;
@@ -433,8 +451,10 @@ impl FastForceField {
                     });
             }
             let mut e = 0.0;
-            for en in energies.iter() {
-                e += en[0];
+            if E {
+                for en in energies.iter() {
+                    e += en[0];
+                }
             }
             e
         })
@@ -446,16 +466,13 @@ impl ForceField for FastForceField {
         self.n
     }
     fn energy(&self, pos: &[f64]) -> f64 {
-        self.eval::<false>(pos, &mut [])
+        self.eval::<false, true>(pos, &mut [])
     }
     fn energy_grad(&self, pos: &[f64], grad: &mut [f64]) -> f64 {
-        let n3 = 3 * self.n;
-        grad[..n3].fill(0.0);
-        let e = self.eval::<true>(pos, grad);
-        for &f in &self.fixed {
-            grad[3 * f..3 * f + 3].fill(0.0);
-        }
-        e
+        self.eval_gradient::<true>(pos, grad)
+    }
+    fn gradient(&self, pos: &[f64], grad: &mut [f64]) {
+        self.eval_gradient::<false>(pos, grad);
     }
     fn energy_breakdown(&self, pos: &[f64]) -> Vec<(String, f64)> {
         let mut out: Vec<(String, f64)> = Vec::new();

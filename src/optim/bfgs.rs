@@ -19,7 +19,7 @@ const MAX_ITER_LINEAR_SEARCH: usize = 1000;
 /// by 0.1 and halves further while any component exceeds 10. Returns the
 /// scale factor applied.
 fn calc_grad(ff: &dyn ForceField, pos: &[f64], grad: &mut [f64], scaling: bool) -> f64 {
-    ff.energy_grad(pos, grad);
+    ff.gradient(pos, grad);
     if !scaling {
         return 1.0;
     }

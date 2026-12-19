@@ -202,6 +202,11 @@ pub trait ForceField: Send + Sync {
     fn energy(&self, pos: &[f64]) -> f64;
     /// Computes the gradient into `grad` (overwritten) and returns the energy.
     fn energy_grad(&self, pos: &[f64], grad: &mut [f64]) -> f64;
+    /// Computes the same gradient as [`Self::energy_grad`] without requesting
+    /// the energy. The default delegates to the combined evaluation.
+    fn gradient(&self, pos: &[f64], grad: &mut [f64]) {
+        self.energy_grad(pos, grad);
+    }
     /// Energy split by term category.
     fn energy_breakdown(&self, pos: &[f64]) -> Vec<(String, f64)> {
         vec![("Total".to_string(), self.energy(pos))]
@@ -247,6 +252,9 @@ impl<T: ForceField + ?Sized> ForceField for Box<T> {
     fn energy_grad(&self, pos: &[f64], grad: &mut [f64]) -> f64 {
         (**self).energy_grad(pos, grad)
     }
+    fn gradient(&self, pos: &[f64], grad: &mut [f64]) {
+        (**self).gradient(pos, grad);
+    }
     fn energy_breakdown(&self, pos: &[f64]) -> Vec<(String, f64)> {
         (**self).energy_breakdown(pos)
     }
@@ -273,6 +281,9 @@ impl<T: ForceField + ?Sized> ForceField for Arc<T> {
     }
     fn energy_grad(&self, pos: &[f64], grad: &mut [f64]) -> f64 {
         (**self).energy_grad(pos, grad)
+    }
+    fn gradient(&self, pos: &[f64], grad: &mut [f64]) {
+        (**self).gradient(pos, grad);
     }
     fn energy_breakdown(&self, pos: &[f64]) -> Vec<(String, f64)> {
         (**self).energy_breakdown(pos)

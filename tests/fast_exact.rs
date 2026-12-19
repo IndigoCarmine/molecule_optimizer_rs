@@ -566,6 +566,17 @@ fn thread_count_and_simd_independence() {
             let mut gv = vec![0.0; pos.len()];
             let es = scalar.energy_grad(&pos, &mut gs);
             let ev = ff.energy_grad(&pos, &mut gv);
+            for (field, expected) in [(&scalar, &gs), (&ff, &gv)] {
+                let mut actual = vec![f64::NAN; pos.len()];
+                field.gradient(&pos, &mut actual);
+                assert!(
+                    actual
+                        .iter()
+                        .zip(expected)
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "{name} grain {grain}: gradient-only result differs"
+                );
+            }
             assert!(
                 (es - ev).abs() <= 1e-12 * es.abs().max(1.0),
                 "{name}: simd {ev} vs scalar {es}"

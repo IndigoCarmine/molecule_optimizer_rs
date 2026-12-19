@@ -65,6 +65,11 @@ pub trait Lane:
     fn eq(self, o: f64) -> Self::M;
     fn select(m: Self::M, a: Self, b: Self) -> Self;
     fn any(m: Self::M) -> bool;
+    /// One mask lane per byte, set where the requested flag is present.
+    #[inline(always)]
+    fn flag_mask<const FLAG: u8>(flags: [u8; 4]) -> Self::M {
+        Self::from_fn(|k| f64::from(flags[k] & FLAG)).gt(0.0)
+    }
     /// Applies a scalar function to every lane.
     fn map(self, f: impl Fn(f64) -> f64) -> Self;
     /// Horizontal sum `((l0 + l1) + l2) + l3`.
@@ -393,17 +398,34 @@ pub fn run<T: Table, L: Lane, const G: bool>(
     r: Range<usize>,
     acc: &mut f64,
 ) {
+    run_with::<T, L, G, true>(tab, pos, grad, r, acc)
+}
+
+#[inline(always)]
+fn run_with<T: Table, L: Lane, const G: bool, const E: bool>(
+    tab: &T,
+    pos: &[f64],
+    grad: &mut [f64],
+    r: Range<usize>,
+    acc: &mut f64,
+) {
     let mut t = r.start;
     let mut lanes = [0.0f64; 4];
     while t + L::N <= r.end {
-        tab.block::<L, G>(pos, grad, t).write(&mut lanes);
-        for e in &lanes[..L::N] {
-            *acc += *e;
+        let energy = tab.block::<L, G>(pos, grad, t);
+        if E {
+            energy.write(&mut lanes);
+            for e in &lanes[..L::N] {
+                *acc += *e;
+            }
         }
         t += L::N;
     }
     while t < r.end {
-        *acc += tab.block::<f64, G>(pos, grad, t);
+        let energy = tab.block::<f64, G>(pos, grad, t);
+        if E {
+            *acc += energy;
+        }
         t += 1;
     }
 }
@@ -418,22 +440,33 @@ pub fn run_simd<T: Table, const G: bool>(
     r: Range<usize>,
     acc: &mut f64,
 ) {
+    run_simd_with::<T, G, true>(tab, pos, grad, r, acc)
+}
+
+#[inline]
+fn run_simd_with<T: Table, const G: bool, const E: bool>(
+    tab: &T,
+    pos: &[f64],
+    grad: &mut [f64],
+    r: Range<usize>,
+    acc: &mut f64,
+) {
     #[cfg(target_arch = "x86_64")]
     if super::avx::available() {
         #[target_feature(enable = "avx")]
-        unsafe fn avx<T: Table, const G: bool>(
+        unsafe fn avx<T: Table, const G: bool, const E: bool>(
             tab: &T,
             pos: &[f64],
             grad: &mut [f64],
             r: Range<usize>,
             acc: &mut f64,
         ) {
-            run::<T, super::avx::A4, G>(tab, pos, grad, r, acc)
+            run_with::<T, super::avx::A4, G, E>(tab, pos, grad, r, acc)
         }
         // SAFETY: the CPU supports AVX (checked above).
-        return unsafe { avx::<T, G>(tab, pos, grad, r, acc) };
+        return unsafe { avx::<T, G, E>(tab, pos, grad, r, acc) };
     }
-    run::<T, V4, G>(tab, pos, grad, r, acc)
+    run_with::<T, V4, G, E>(tab, pos, grad, r, acc)
 }
 
 /// UFF harmonic bond stretch.
@@ -1219,12 +1252,26 @@ impl Bonded {
         simd: bool,
         acc: &mut f64,
     ) {
+        self.eval_terms::<G, true>(k, pos, grad, r, simd, acc)
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn eval_terms<const G: bool, const E: bool>(
+        &self,
+        k: TableKind,
+        pos: &[f64],
+        grad: &mut [f64],
+        r: Range<usize>,
+        simd: bool,
+        acc: &mut f64,
+    ) {
         macro_rules! go {
             ($t:expr) => {
                 if simd {
-                    run_simd::<_, G>($t, pos, grad, r, acc)
+                    run_simd_with::<_, G, E>($t, pos, grad, r, acc)
                 } else {
-                    run::<_, f64, G>($t, pos, grad, r, acc)
+                    run_with::<_, f64, G, E>($t, pos, grad, r, acc)
                 }
             };
         }
@@ -1259,16 +1306,28 @@ impl Bonded {
         simd: bool,
         acc: &mut f64,
     ) {
+        self.eval_table_with::<G, true>(k, pos, grad, simd, acc)
+    }
+
+    #[inline]
+    pub(super) fn eval_table_with<const G: bool, const E: bool>(
+        &self,
+        k: TableKind,
+        pos: &[f64],
+        grad: &mut [f64],
+        simd: bool,
+        acc: &mut f64,
+    ) {
         let n = self.len_of(k);
         if n == 0 {
             return;
         }
-        if k.grouped() {
+        if E && k.grouped() {
             let mut local = 0.0;
-            self.eval::<G>(k, pos, grad, 0..n, simd, &mut local);
+            self.eval_terms::<G, E>(k, pos, grad, 0..n, simd, &mut local);
             *acc += local;
         } else {
-            self.eval::<G>(k, pos, grad, 0..n, simd, acc);
+            self.eval_terms::<G, E>(k, pos, grad, 0..n, simd, acc);
         }
     }
 

@@ -20,6 +20,10 @@ pub enum Algorithm {
     #[default]
     Auto,
     Bfgs,
+    /// BFGS with a line search initialized from the previous accepted step.
+    /// Uses the BFGS convergence criteria but may reach a different local
+    /// minimum.
+    AdaptiveBfgs,
     /// Limited-memory BFGS with the given history size.
     Lbfgs(usize),
     /// FIRE ([`fire`]) with [`fire::FireOptions`] defaults, except that

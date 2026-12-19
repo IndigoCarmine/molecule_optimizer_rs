@@ -56,21 +56,18 @@ impl SymmMatrix {
 
     /// RDKit `multiply(SymmMatrix, Vector, Vector)`.
     fn mul_vec(&self, x: &[f64], y: &mut [f64]) {
-        let n = self.n;
-        let a = &self.data;
-        for i in 0..n {
-            let mut acc = 0.0;
-            let mut id_a = i * (i + 1) / 2;
-            for &xj in x.iter().take(i + 1) {
-                acc += a[id_a] * xj;
-                id_a += 1;
+        let mut rows = self.data.as_slice();
+        for (i, &xi) in x[..self.n].iter().enumerate() {
+            let (row, rest) = rows.split_at(i + 1);
+            rows = rest;
+            let (previous, current) = y.split_at_mut(i);
+            let mut sum = 0.0;
+            // Read each entry once, keeping every output's sum in column order.
+            for ((&a, &xj), yj) in row[..i].iter().zip(x).zip(previous) {
+                sum += a * xj;
+                *yj += a * xi;
             }
-            id_a -= 1;
-            for (j, &xj) in x.iter().enumerate().take(n).skip(i + 1) {
-                id_a += j;
-                acc += a[id_a] * xj;
-            }
-            y[i] = acc;
+            current[0] = sum + row[i] * xi;
         }
     }
 }
@@ -205,45 +202,70 @@ pub fn compute_initial_coords(
     rand_neg_eig: bool,
     num_zero_fail: u32,
 ) -> bool {
-    let n = dist_mat.num_rows();
+    compute_initial_coords_in_place(
+        &mut dist_mat.clone(),
+        positions,
+        dim,
+        rng,
+        rand_neg_eig,
+        num_zero_fail,
+    )
+}
+
+/// Reuses the sampled distance matrix for the metric matrix and its deflation.
+pub(super) fn compute_initial_coords_in_place(
+    metric: &mut SymmMatrix,
+    positions: &mut [f64],
+    dim: usize,
+    rng: &mut DoubleSource,
+    rand_neg_eig: bool,
+    num_zero_fail: u32,
+) -> bool {
+    let n = metric.num_rows();
     assert_eq!(positions.len(), n * dim);
-    let data = dist_mat.data();
-    let mut sq = SymmMatrix::new(n, 0.0);
-    let mut t = SymmMatrix::new(n, 0.0);
-    let mut eig_vecs = vec![0.0; dim * n];
-    let mut eig_vals = vec![0.0; dim];
 
     let mut sum_sq_d2 = 0.0;
-    {
-        let sqd = sq.data_mut();
-        for (i, d) in data.iter().enumerate() {
-            sqd[i] = d * d;
-            sum_sq_d2 += sqd[i];
+    let mut sq_d0i = vec![0.0; n];
+    let mut rows = metric.data_mut();
+    for i in 0..n {
+        let (row, rest) = rows.split_at_mut(i + 1);
+        rows = rest;
+        let (previous_sums, current) = sq_d0i.split_at_mut(i);
+        let mut sum = 0.0;
+        for (distance, other_sum) in row.iter_mut().zip(previous_sums) {
+            *distance *= *distance;
+            sum_sq_d2 += *distance;
+            sum += *distance;
+            *other_sum += *distance;
         }
+        let diagonal = &mut row[i];
+        *diagonal *= *diagonal;
+        sum_sq_d2 += *diagonal;
+        current[0] = sum + *diagonal;
     }
     sum_sq_d2 /= (n * n) as f64;
 
-    let mut sq_d0i = vec![0.0; n];
-    for i in 0..n {
-        for j in 0..n {
-            sq_d0i[i] += sq.get(i, j);
-        }
-        sq_d0i[i] /= n as f64;
-        sq_d0i[i] -= sum_sq_d2;
-        if sq_d0i[i] < EIGVAL_TOL && n > 3 {
+    for sum in &mut sq_d0i {
+        *sum /= n as f64;
+        *sum -= sum_sq_d2;
+        if *sum < EIGVAL_TOL && n > 3 {
             return false;
         }
     }
-    for i in 0..n {
-        for j in 0..=i {
-            let val = 0.5 * (sq_d0i[i] + sq_d0i[j] - sq.get(i, j));
-            t.set(i, j, val);
+    let mut rows = metric.data_mut();
+    for (i, &si) in sq_d0i.iter().enumerate() {
+        let (row, rest) = rows.split_at_mut(i + 1);
+        rows = rest;
+        for (distance, &sj) in row.iter_mut().zip(&sq_d0i) {
+            *distance = 0.5 * (si + sj - *distance);
         }
     }
+    let mut eig_vecs = vec![0.0; dim * n];
+    let mut eig_vals = vec![0.0; dim];
     let n_eigs = dim.min(n);
     power_eigen_solver(
         n_eigs,
-        &mut t,
+        metric,
         &mut eig_vals,
         &mut eig_vecs,
         (sum_sq_d2 * n as f64) as i32,
@@ -293,6 +315,24 @@ fn _unused(_: MinstdRand) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_matvec_keeps_column_summation_order() {
+        let mut matrix = SymmMatrix::new(4, 0.0);
+        matrix
+            .data_mut()
+            .copy_from_slice(&[1.0, 1e16, -1e16, 2.0, 1.0, -3.0, -3.0, 2.0, 1e16, 1.0]);
+        let x = [1.0; 4];
+        let mut y = [42.0; 4];
+        matrix.mul_vec(&x, &mut y);
+        let expected: [f64; 4] = std::array::from_fn(|i| {
+            x.iter()
+                .enumerate()
+                .map(|(j, &xj)| matrix.get(i, j) * xj)
+                .sum()
+        });
+        assert_eq!(y, expected);
+    }
 
     #[test]
     fn power_solver_dense() {

@@ -4,7 +4,7 @@
 //! functor in `Code/ForceField/ForceField.cpp` (BSD-3-Clause,
 //! Copyright (C) 2004-2008 Greg Landrum and Rational Discovery LLC).
 
-use super::{IterationInfo, MinimizeOptions, MinimizeResult, MinimizeStatus, Observer};
+use super::{Algorithm, IterationInfo, MinimizeOptions, MinimizeResult, MinimizeStatus, Observer};
 use crate::ff::ForceField;
 use std::ops::ControlFlow;
 
@@ -40,13 +40,13 @@ fn calc_grad(ff: &dyn ForceField, pos: &[f64], grad: &mut [f64], scaling: bool) 
     scale
 }
 
-/// Returns `(resCode, newVal)`; `new_pt` receives the new point.
-/// resCode: 0 success, 1 step too small, -1 bad direction.
+/// Returns the status, energy and accepted step size. `new_pt` receives the
+/// new point. Status is 0 on success, 1 for a step too small, or -1 for a
+/// bad direction. Failed searches return a step size of zero.
 ///
 /// `point_step = Some((d, cap))` (from [`ForceField::max_point_step`], `d`
 /// the dimension of a point) additionally scales `dir` so that no point
-/// moves farther than `cap` (not part of RDKit; `None` keeps RDKit's
-/// behavior exactly).
+/// moves farther than `cap`. The RDKit search starts at `initial_lambda = 1.0`.
 #[allow(clippy::too_many_arguments)]
 fn linear_search(
     ff: &dyn ForceField,
@@ -57,7 +57,8 @@ fn linear_search(
     new_pt: &mut [f64],
     max_step: f64,
     point_step: Option<(usize, f64)>,
-) -> (i32, f64) {
+    initial_lambda: f64,
+) -> (i32, f64, f64) {
     let dim = old_pt.len();
     let mut new_val = old_val;
     let sum = dir.iter().map(|d| d * d).sum::<f64>().sqrt();
@@ -81,7 +82,7 @@ fn linear_search(
     let slope: f64 = dir.iter().zip(grad).map(|(d, g)| d * g).sum();
     if slope >= 0.0 {
         new_pt.copy_from_slice(old_pt);
-        return (-1, old_val);
+        return (-1, old_val, 0.0);
     }
     let mut test: f64 = 0.0;
     for i in 0..dim {
@@ -91,24 +92,25 @@ fn linear_search(
         }
     }
     let lambda_min = MOVETOL / test;
-    let mut lambda = 1.0;
+    let mut lambda = initial_lambda.max(lambda_min.min(1.0));
     let mut lambda2 = 0.0;
     let mut val2 = 0.0;
     let mut it = 0;
     while it < MAX_ITER_LINEAR_SEARCH {
         if lambda < lambda_min {
             new_pt.copy_from_slice(old_pt);
-            return (1, old_val);
+            return (1, old_val, 0.0);
         }
         for i in 0..dim {
             new_pt[i] = old_pt[i] + lambda * dir[i];
         }
         new_val = ff.energy(new_pt);
         if new_val - old_val <= FUNCTOL * lambda * slope {
-            return (0, new_val);
+            return (0, new_val, lambda);
         }
         let tmp_lambda = if it == 0 {
-            -slope / (2.0 * (new_val - old_val - slope))
+            // Minimize the quadratic through f(0), f'(0) and f(lambda).
+            -slope * lambda * lambda / (2.0 * (new_val - old_val - lambda * slope))
         } else {
             let rhs1 = new_val - old_val - lambda * slope;
             let rhs2 = val2 - old_val - lambda2 * slope;
@@ -144,7 +146,7 @@ fn linear_search(
     }
     new_pt.copy_from_slice(old_pt);
     let _ = new_val;
-    (1, old_val)
+    (1, old_val, 0.0)
 }
 
 fn grad_converged(
@@ -649,8 +651,26 @@ pub(crate) fn minimize_bfgs_impl(
     let mut func_val = fp;
     let max_iters = if endless { usize::MAX } else { opts.max_iters };
     let mut stalled = false;
+    let adaptive = opts.algorithm == Algorithm::AdaptiveBfgs;
+    let mut initial_lambda = 1.0;
     for iter in 1..=max_iters {
-        let (status, fv) = linear_search(ff, pos, fp, grad, xi, new_pos, max_step, point_step);
+        let (status, fv, lambda) = linear_search(
+            ff,
+            pos,
+            fp,
+            grad,
+            xi,
+            new_pos,
+            max_step,
+            point_step,
+            initial_lambda,
+        );
+        // Allow the next direction to take a larger step, up to the full step.
+        initial_lambda = if adaptive && status == 0 {
+            (1.5 * lambda).clamp(1e-3, 1.0)
+        } else {
+            1.0
+        };
         func_val = fv;
         if status < 0 {
             if endless {
@@ -694,6 +714,7 @@ pub(crate) fn minimize_bfgs_impl(
         if test < TOLX {
             if endless {
                 // no measurable step: restart from steepest descent
+                initial_lambda = 1.0;
                 calc_grad(ff, pos, grad, scaling);
                 inv_hessian.reset_identity();
                 pending = None;
@@ -905,7 +926,8 @@ pub(crate) fn minimize_lbfgs_impl(
     let max_iters = if endless { usize::MAX } else { opts.max_iters };
     let mut stalled = false;
     for iter in 1..=max_iters {
-        let (status, fv) = linear_search(ff, pos, fp, grad, xi, new_pos, max_step, point_step);
+        let (status, fv, _) =
+            linear_search(ff, pos, fp, grad, xi, new_pos, max_step, point_step, 1.0);
         if status < 0 {
             if endless {
                 // bad direction: restart from steepest descent
@@ -1045,7 +1067,7 @@ pub(crate) fn minimize_lbfgs_impl(
 #[cfg(test)]
 mod tests {
     use super::super::*;
-    use super::{PackedSym, Update, fused_pass};
+    use super::{PackedSym, Update, fused_pass, linear_search};
     use crate::ff::{Contrib, ContribForceField};
 
     #[test]
@@ -1087,6 +1109,28 @@ mod tests {
     }
 
     #[test]
+    fn line_search_interpolates_from_a_nonunit_step() {
+        let mut ff = ContribForceField::new(1, 3);
+        ff.add_contrib(Box::new(Rosen));
+        let pos = [1.0, 1.0, 1.0];
+        let mut dir = [0.0, 0.0, -4.0];
+        let mut next = [0.0; 3];
+        let (status, energy, lambda) = linear_search(
+            &ff,
+            &pos,
+            1.0,
+            &[0.0, 0.0, 2.0],
+            &mut dir,
+            &mut next,
+            10.0,
+            None,
+            0.75,
+        );
+        assert_eq!((status, energy, lambda), (0, 0.0, 0.25));
+        assert_eq!(next, [1.0, 1.0, 0.0]);
+    }
+
+    #[test]
     fn lbfgs_history_is_bounded_by_iteration_limit() {
         let mut ff = ContribForceField::new(1, 3);
         ff.add_contrib(Box::new(Rosen));
@@ -1109,7 +1153,11 @@ mod tests {
 
     #[test]
     fn rosenbrock() {
-        for alg in [Algorithm::Bfgs, Algorithm::Lbfgs(5)] {
+        for alg in [
+            Algorithm::Bfgs,
+            Algorithm::AdaptiveBfgs,
+            Algorithm::Lbfgs(5),
+        ] {
             let mut ff = ContribForceField::new(1, 3);
             ff.add_contrib(Box::new(Rosen));
             let mut p = vec![-1.2, 1.0, 0.5];

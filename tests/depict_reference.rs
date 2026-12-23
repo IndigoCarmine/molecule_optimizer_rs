@@ -1,6 +1,11 @@
 //! Compares `depict::compute_2d_coords` with RDKit's
 //! `rdDepictor.Compute2DCoords` (tools/gen_depict_reference.py) on the same
 //! molblocks read with `SDMolSupplier(removeHs=False)`.
+//!
+//! RDKit breaks ties between equally good depictions by rounding errors, so
+//! some of its depictions depend on the platform's math library, and so do
+//! ours. `reference_linux.json` has the ones that RDKit draws differently on
+//! Linux; each depiction has to agree with one of the two.
 
 use molecule_optimizer_rs::depict::{Compute2DCoordsParams, compute_2d_coords};
 use molecule_optimizer_rs::io;
@@ -47,8 +52,10 @@ fn max_dev(got: &[[f64; 3]], want: &Value) -> f64 {
 }
 
 fn run(key: &str, sdf: &str) -> (usize, Vec<String>) {
-    let reference: Value =
-        serde_json::from_str(&std::fs::read_to_string("tests/data/depict/reference.json").unwrap()).unwrap();
+    let read = |name: &str| -> Value {
+        serde_json::from_str(&std::fs::read_to_string(format!("tests/data/depict/{name}")).unwrap()).unwrap()
+    };
+    let (reference, linux) = (read("reference.json"), read("reference_linux.json"));
     let text = std::fs::read_to_string(sdf).unwrap();
     let mols = io::read_sdf(&text).unwrap();
     let mut checked = 0;
@@ -58,9 +65,13 @@ fn run(key: &str, sdf: &str) -> (usize, Vec<String>) {
         assert!(exp.is_object(), "no reference for {key}/{}", mol.name);
         for (variant, v) in exp.as_object().unwrap() {
             let params = variant_params(variant, v);
-            let want = if variant == "coordmap" { &v["coords"] } else { v };
             let got = compute_2d_coords(mol, &params).unwrap();
-            let d = max_dev(&got, want);
+            let dev = |v: &Value| max_dev(&got, if variant == "coordmap" { &v["coords"] } else { v });
+            let mut d = dev(v);
+            let other = &linux[key][&mol.name][variant];
+            if !other.is_null() {
+                d = d.min(dev(other));
+            }
             checked += 1;
             if d.is_nan() || d > TOL {
                 fails.push(format!("{key}/{}/{variant}: max deviation {d:.3e}", mol.name));

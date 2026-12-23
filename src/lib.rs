@@ -15,7 +15,10 @@
 //!
 //! Large parts of this crate are ports of the RDKit
 //! (<https://github.com/rdkit/rdkit>), which is distributed under the
-//! BSD 3-Clause license.  See `LICENSE` and `LICENSE-RDKIT.txt`.
+//! BSD 3-Clause license.  See `LICENSE` and `LICENSE-RDKIT.txt`. [`mopac`]
+//! and [`optim::ef`] contain parts of OpenMOPAC (Apache-2.0, see
+//! `LICENSE-MOPAC.txt`) and data of openff-recharge (MIT, see
+//! `LICENSE-OPENFF-RECHARGE.txt`).
 
 // The ported numerical / graph code deliberately mirrors RDKit's C++ control
 // flow (index loops, nested conditions) to keep the port reviewable against
@@ -30,6 +33,7 @@ pub mod error;
 pub mod fast;
 pub mod ff;
 pub mod io;
+pub mod mopac;
 pub mod optim;
 pub mod perception;
 pub mod smarts;

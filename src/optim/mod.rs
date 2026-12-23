@@ -5,8 +5,12 @@
 //! Discovery LLC), including the gradient scaling performed by RDKit's
 //! `ForceField::minimize`. An L-BFGS variant using the same line search is
 //! provided for large systems.
+//!
+//! [`ef`] is a port of the minimization part of MOPAC's eigenvector-following
+//! optimizer (OpenMOPAC, Apache-2.0).
 
 pub mod bfgs;
+pub mod ef;
 
 use crate::ff::ForceField;
 use std::ops::ControlFlow;
@@ -20,6 +24,15 @@ pub enum Algorithm {
     Bfgs,
     /// Limited-memory BFGS with the given history size.
     Lbfgs(usize),
+    /// MOPAC's eigenvector following (rational function optimization with a
+    /// trust radius and an explicit Hessian, see [`ef`]). Needs few energy
+    /// evaluations, but diagonalizes the Hessian in every iteration: meant
+    /// for expensive energy functions such as [`crate::mopac`].
+    ///
+    /// Here `force_tol` is MOPAC's `GNORM`, the norm of the whole gradient
+    /// (kcal/mol/Å); `rdkit_grad_scaling` is ignored. Use
+    /// [`MinimizeOptions::mopac`] for suitable settings.
+    Ef,
 }
 
 /// Coordinates (dimension) above which `Auto` switches to L-BFGS.
@@ -69,6 +82,12 @@ impl Default for MinimizeOptions {
 }
 
 impl MinimizeOptions {
+    /// MOPAC's settings with the keyword `PRECISE`: [`Algorithm::Ef`] until
+    /// the gradient norm is below 0.05 kcal/mol/Å, at most 2000 iterations.
+    pub fn mopac() -> Self {
+        MinimizeOptions { max_iters: 2000, force_tol: 0.05, algorithm: Algorithm::Ef, ..Default::default() }
+    }
+
     /// `true` in endless mode (`force_tol <= 0`, see [`force_tol`](Self::force_tol)).
     pub fn is_endless(&self) -> bool {
         self.force_tol <= 0.0
@@ -166,6 +185,7 @@ pub fn minimize_with(
     };
     let mut res = match alg {
         Algorithm::Lbfgs(m) => bfgs::minimize_lbfgs_impl(ff, pos, opts, m.max(1), endless, observer),
+        Algorithm::Ef => ef::minimize_ef_impl(ff, pos, opts, endless, observer),
         _ => bfgs::minimize_bfgs_impl(ff, pos, opts, endless, observer),
     };
     let mut g = vec![0.0; dim];

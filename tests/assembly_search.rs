@@ -47,6 +47,10 @@ fn water_dimer_search() -> AssemblySearchResult {
     assembly_search(&AssemblyInput::Molecules(vec![(monomer("water"), 2)]), &MmffBuilder::default(), &opts).unwrap()
 }
 
+/// About 6 % of the trials end in the cyclic dimer, and which ones do depends
+/// on the platform's math library; 128 trials miss it with p < 0.001.
+const ACID_TRIALS: usize = 128;
+
 fn acetic_acid_dimer_search(mode: AssemblyMode, trials: usize) -> AssemblySearchResult {
     let opts = AssemblySearchOptions { num_trials: trials, mode, ..Default::default() };
     assembly_search(&AssemblyInput::Molecules(vec![(monomer("acetic_acid"), 2)]), &MmffBuilder::default(), &opts)
@@ -108,7 +112,7 @@ fn water_dimer_is_the_linear_hydrogen_bonded_structure() {
 
 #[test]
 fn acetic_acid_dimer_is_cyclic() {
-    let r = acetic_acid_dimer_search(AssemblyMode::LambdaContinuation, 32);
+    let r = acetic_acid_dimer_search(AssemblyMode::LambdaContinuation, ACID_TRIALS);
     let best = r.global_minimum().unwrap();
     let (h1, h2) = acid_hbonds(&best.coords);
     println!(
@@ -124,7 +128,7 @@ fn acetic_acid_dimer_is_cyclic() {
 fn write_assembly_fixtures() {
     for (name, r) in [
         ("water_dimer", water_dimer_search()),
-        ("acetic_acid_dimer", acetic_acid_dimer_search(AssemblyMode::LambdaContinuation, 32)),
+        ("acetic_acid_dimer", acetic_acid_dimer_search(AssemblyMode::LambdaContinuation, ACID_TRIALS)),
     ] {
         let best = r.global_minimum().unwrap();
         let mut m = r.complex.clone();
@@ -168,7 +172,7 @@ fn read_ref(name: &str) -> RdkitRef {
 fn lowest_structures_agree_with_rdkit_reminimization() {
     for (name, r) in [
         ("water_dimer", water_dimer_search()),
-        ("acetic_acid_dimer", acetic_acid_dimer_search(AssemblyMode::LambdaContinuation, 32)),
+        ("acetic_acid_dimer", acetic_acid_dimer_search(AssemblyMode::LambdaContinuation, ACID_TRIALS)),
     ] {
         let rf = read_ref(name);
         let found = io::read_file(data(&format!("{name}_found.sdf"))).unwrap().remove(0);

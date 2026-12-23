@@ -89,9 +89,8 @@ Cornell 1995 の Table 14 の脚注と書式ページで確認した。実装は
 
 ### 7. 部分電荷
 
-- GAFF 2004 は RESP（HF/6-31G\*）か AM1-BCC を使う。どちらも量子化学計算が要るので実装していない。
-- 現在は利用者が渡す。渡さなければ静電項なしで、`GaffBuilder::assign` が警告を返す。
-- 候補: AM1-BCC を近似する学習モデル（EspalomaCharge、MIT ライセンス）。移植は別の大きな作業になる。
+- GAFF 2004 は RESP（HF/6-31G\*）か AM1-BCC を使う。AM1-BCC は `mopac::am1_bcc_charges` で計算できる（RESP は未実装）。
+- `GaffBuilder` は自動では計算しない。利用者が渡す。渡さなければ静電項なしで、`GaffBuilder::assign` が警告を返す。
 - 当面の解決策: MOL2 の電荷をそのまま渡せる入口を足す。
 
 ### 8. Table 5 と dat の差

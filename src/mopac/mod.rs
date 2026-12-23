@@ -11,6 +11,7 @@
 //!   [`Algorithm::Ef`](crate::optim::Algorithm::Ef);
 //!   [`MinimizeOptions::mopac`](crate::optim::MinimizeOptions::mopac) selects
 //!   it with MOPAC's convergence criterion
+//! * [`am1_bcc_charges`] gives AM1-BCC charges, the charges GAFF is used with
 //!
 //! The AM1 parameters, the constants and the minimizer are taken from
 //! [OpenMOPAC](https://github.com/openmopac/mopac) (Apache-2.0, Copyright
@@ -33,6 +34,7 @@
 //! # }
 //! ```
 
+mod bcc;
 mod integrals;
 mod num;
 mod params;
@@ -41,6 +43,7 @@ mod scf;
 #[cfg(test)]
 mod tests;
 
+pub use bcc::{am1_bcc_charges, bond_charge_corrections};
 pub use params::{BOHR, EV_KCAL, HARTREE_EV};
 pub use scf::ScfOptions;
 

@@ -17,7 +17,8 @@
 //! (<https://github.com/rdkit/rdkit>), which is distributed under the
 //! BSD 3-Clause license.  See `LICENSE` and `LICENSE-RDKIT.txt`. [`mopac`]
 //! and [`optim::ef`] contain parts of OpenMOPAC (Apache-2.0, see
-//! `LICENSE-MOPAC.txt`).
+//! `LICENSE-MOPAC.txt`) and data of openff-recharge (MIT, see
+//! `LICENSE-OPENFF-RECHARGE.txt`).
 
 // The ported numerical / graph code deliberately mirrors RDKit's C++ control
 // flow (index loops, nested conditions) to keep the port reviewable against

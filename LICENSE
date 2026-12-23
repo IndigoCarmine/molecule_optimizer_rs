@@ -29,3 +29,12 @@ SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
 CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+------------------------------------------------------------------------------
+
+Some files are derived from works under other licenses, as stated in them:
+- OpenMOPAC, Copyright 2021 Virginia Polytechnic Institute and State
+  University, Apache License 2.0 (see LICENSE-MOPAC.txt): src/mopac/,
+  src/optim/ef.rs, src/data/mopac/am1.tsv
+- openff-recharge, Copyright (c) 2020 Simon Boothroyd, MIT License (see
+  LICENSE-OPENFF-RECHARGE.txt): src/mopac/bcc.rs, src/data/mopac/bcc.tsv

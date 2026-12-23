@@ -122,7 +122,7 @@ fn endless_minimize_runs_past_convergence_until_break() {
     }
     .build(&mol, &[])
     .unwrap();
-    for alg in [Algorithm::Bfgs, Algorithm::Lbfgs(5)] {
+    for alg in [Algorithm::Bfgs, Algorithm::Lbfgs(5), Algorithm::Ef] {
         let mut p0 = mol.flat_coords();
         let normal = minimize(
             &ff,
@@ -213,7 +213,7 @@ async fn endless_job_streams_frames_and_stops_promptly_on_cancel() {
         &OptimizeOptions::default(),
     )
     .unwrap();
-    for alg in [Algorithm::Bfgs, Algorithm::Lbfgs(5)] {
+    for alg in [Algorithm::Bfgs, Algorithm::Lbfgs(5), Algorithm::Ef] {
         let eng = engine(Duration::from_millis(1));
         let mut opts = OptimizeOptions::default();
         opts.minimize.force_tol = 0.0;
@@ -417,7 +417,7 @@ fn minimize_with_non_endless_stops_with_zero_force_tol() {
     }
     .build(&mol, &[])
     .unwrap();
-    for alg in [Algorithm::Bfgs, Algorithm::Lbfgs(5)] {
+    for alg in [Algorithm::Bfgs, Algorithm::Lbfgs(5), Algorithm::Ef] {
         let mut p = mol.flat_coords();
         let opts = MinimizeOptions {
             max_iters: 40,

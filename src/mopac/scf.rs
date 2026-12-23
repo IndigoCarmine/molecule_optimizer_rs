@@ -1,0 +1,433 @@
+//! Closed-shell AM1 SCF: Fock matrix, DIIS, energy and analytic gradient.
+
+use super::integrals::{Multipoles, NPAIR, Overlaps, PairTerms, pair, pair_terms};
+use super::num::{Dual, Real};
+use super::params::{BOHR, EV_KCAL, Element, am1};
+use crate::core::element;
+use crate::error::{Error, Result};
+use nalgebra::DMatrix;
+use rayon::prelude::*;
+
+/// SCF settings.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScfOptions {
+    /// Largest element of the commutator `[F, P]` (eV) at convergence.
+    pub tolerance: f64,
+    /// Iteration limit of each attempt. When it is reached the calculation
+    /// is repeated from the atomic densities with a level shift.
+    pub max_iters: usize,
+}
+
+impl Default for ScfOptions {
+    fn default() -> Self {
+        ScfOptions { tolerance: 1e-7, max_iters: 100 }
+    }
+}
+
+/// Level shifts (eV) of the successive SCF attempts.
+const LEVEL_SHIFTS: [f64; 3] = [0.0, 3.0, 12.0];
+const DIIS_SIZE: usize = 8;
+
+/// Molecule-specific tables of the Hamiltonian.
+pub(crate) struct Hamiltonian {
+    pub elements: Vec<&'static Element>,
+    /// First orbital of every atom.
+    pub offset: Vec<usize>,
+    pub norb: usize,
+    pub nocc: usize,
+    multipoles: Vec<Multipoles>,
+    /// Overlap expressions by (kind of A, kind of B).
+    overlaps: Vec<Overlaps>,
+    kind: Vec<usize>,
+    nkind: usize,
+    /// Atom pairs (i < j).
+    pairs: Vec<(usize, usize)>,
+    /// `Σ (eheat - eisol)` in kcal/mol.
+    atomic_heat: f64,
+}
+
+/// Converged SCF solution.
+#[derive(Debug, Clone)]
+pub(crate) struct Solution {
+    pub density: DMatrix<f64>,
+    pub orbital_energies: Vec<f64>,
+    /// eV
+    pub electronic: f64,
+    pub core: f64,
+    pub iterations: usize,
+}
+
+impl Hamiltonian {
+    pub fn new(atomic_numbers: &[u8], charge: i32) -> Result<Self> {
+        let elements = atomic_numbers
+            .iter()
+            .map(|&z| am1(z).ok_or_else(|| Error::MissingParameters(format!("AM1: element {} is not supported", element::element(z).symbol))))
+            .collect::<Result<Vec<_>>>()?;
+        let mut offset = Vec::with_capacity(elements.len());
+        let mut norb = 0;
+        for e in &elements {
+            offset.push(norb);
+            norb += e.norb;
+        }
+        let nel = elements.iter().map(|e| e.core as i64).sum::<i64>() - charge as i64;
+        if nel < 0 || nel > 2 * norb as i64 {
+            return Err(Error::InvalidArgument(format!("AM1: charge {charge} is impossible for this molecule")));
+        }
+        if nel % 2 != 0 {
+            return Err(Error::InvalidArgument(format!("AM1: odd number of electrons ({nel}) with charge {charge}; only closed shells are supported")));
+        }
+        let mut kinds: Vec<&'static Element> = Vec::new();
+        let kind = elements
+            .iter()
+            .map(|e| {
+                kinds.iter().position(|k| k.z == e.z).unwrap_or_else(|| {
+                    kinds.push(e);
+                    kinds.len() - 1
+                })
+            })
+            .collect();
+        let n = elements.len();
+        Ok(Hamiltonian {
+            atomic_heat: elements.iter().map(|e| e.eheat - e.eisol * EV_KCAL).sum(),
+            offset,
+            norb,
+            nocc: nel as usize / 2,
+            multipoles: kinds.iter().map(|e| Multipoles::new(e)).collect(),
+            overlaps: kinds.iter().flat_map(|a| kinds.iter().map(move |b| Overlaps::new(a, b))).collect(),
+            nkind: kinds.len(),
+            kind,
+            pairs: (0..n).flat_map(|i| (i + 1..n).map(move |j| (i, j))).collect(),
+            elements,
+        })
+    }
+
+    /// Heat of formation (kcal/mol) from the electronic and core energies.
+    pub fn heat(&self, s: &Solution) -> f64 {
+        (s.electronic + s.core) * EV_KCAL + self.atomic_heat
+    }
+
+    fn pair<T: Real>(&self, i: usize, j: usize, v: [T; 3]) -> PairTerms<T> {
+        let (a, b) = (self.kind[i], self.kind[j]);
+        pair_terms(self.elements[i], self.elements[j], &self.multipoles[a], &self.multipoles[b], &self.overlaps[a * self.nkind + b], v)
+    }
+
+    /// Density of neutral atoms scaled to the number of electrons.
+    fn atomic_density(&self) -> DMatrix<f64> {
+        let mut p = DMatrix::zeros(self.norb, self.norb);
+        let total: f64 = self.elements.iter().map(|e| e.core).sum();
+        let scale = 2.0 * self.nocc as f64 / total;
+        for (e, &o) in self.elements.iter().zip(&self.offset) {
+            for k in 0..e.norb {
+                p[(o + k, o + k)] = e.core / e.norb as f64 * scale;
+            }
+        }
+        p
+    }
+
+    /// Adds the one-center two-electron terms to `f`.
+    fn one_center(&self, p: &DMatrix<f64>, f: &mut DMatrix<f64>) {
+        for (e, &o) in self.elements.iter().zip(&self.offset) {
+            let pss = p[(o, o)];
+            f[(o, o)] += 0.5 * pss * e.gss;
+            if e.norb == 1 {
+                continue;
+            }
+            let ppp: f64 = (1..4).map(|k| p[(o + k, o + k)]).sum();
+            f[(o, o)] += ppp * (e.gsp - 0.5 * e.hsp);
+            for k in 1..4 {
+                let q = p[(o + k, o + k)];
+                f[(o + k, o + k)] += pss * (e.gsp - 0.5 * e.hsp) + 0.5 * q * e.gpp + (ppp - q) * (1.25 * e.gp2 - 0.25 * e.gpp);
+                let sp = p[(o, o + k)] * (1.5 * e.hsp - 0.5 * e.gsp);
+                f[(o, o + k)] += sp;
+                f[(o + k, o)] += sp;
+                for l in 1..k {
+                    let pp = p[(o + k, o + l)] * (0.75 * e.gpp - 1.25 * e.gp2);
+                    f[(o + k, o + l)] += pp;
+                    f[(o + l, o + k)] += pp;
+                }
+            }
+        }
+    }
+
+    /// Adds the two-center Coulomb and exchange terms to `f`.
+    fn two_center(&self, terms: &[PairTerms<f64>], p: &DMatrix<f64>, f: &mut DMatrix<f64>) {
+        for (&(i, j), t) in self.pairs.iter().zip(terms) {
+            let (oi, oj) = (self.offset[i], self.offset[j]);
+            let (ni, nj) = (self.elements[i].norb, self.elements[j].norb);
+            // Coulomb: packed atomic densities with off-diagonal pairs doubled
+            let (qi, qj) = (packed(p, oi, ni), packed(p, oj, nj));
+            for m in 0..ni {
+                for n in 0..=m {
+                    let row = &t.w[pair(m, n)];
+                    let v: f64 = qj.iter().zip(row).map(|(q, w)| q * w).sum();
+                    f[(oi + m, oi + n)] += v;
+                    if m != n {
+                        f[(oi + n, oi + m)] += v;
+                    }
+                }
+            }
+            for l in 0..nj {
+                for s in 0..=l {
+                    let k = pair(l, s);
+                    let v: f64 = qi.iter().zip(&t.w).map(|(q, w)| q * w[k]).sum();
+                    f[(oj + l, oj + s)] += v;
+                    if l != s {
+                        f[(oj + s, oj + l)] += v;
+                    }
+                }
+            }
+            // exchange
+            for m in 0..ni {
+                for l in 0..nj {
+                    let mut v = 0.0;
+                    for n in 0..ni {
+                        let row = &t.w[pair(m, n)];
+                        for s in 0..nj {
+                            v += p[(oi + n, oj + s)] * row[pair(l, s)];
+                        }
+                    }
+                    f[(oi + m, oj + l)] -= 0.5 * v;
+                    f[(oj + l, oi + m)] -= 0.5 * v;
+                }
+            }
+        }
+    }
+
+    fn core_hamiltonian(&self, terms: &[PairTerms<f64>]) -> (DMatrix<f64>, f64) {
+        let mut h = DMatrix::zeros(self.norb, self.norb);
+        let mut core = 0.0;
+        for (e, &o) in self.elements.iter().zip(&self.offset) {
+            h[(o, o)] = e.uss;
+            for k in 1..e.norb {
+                h[(o + k, o + k)] = e.upp;
+            }
+        }
+        for (&(i, j), t) in self.pairs.iter().zip(terms) {
+            let (oi, oj) = (self.offset[i], self.offset[j]);
+            let (a, b) = (self.elements[i], self.elements[j]);
+            core += t.core;
+            for m in 0..a.norb {
+                for n in 0..a.norb {
+                    h[(oi + m, oi + n)] -= b.core * t.w[pair(m, n)][0];
+                }
+                for l in 0..b.norb {
+                    h[(oi + m, oj + l)] = t.beta[m][l];
+                    h[(oj + l, oi + m)] = t.beta[m][l];
+                }
+            }
+            for l in 0..b.norb {
+                for s in 0..b.norb {
+                    h[(oj + l, oj + s)] -= a.core * t.w[0][pair(l, s)];
+                }
+            }
+        }
+        (h, core)
+    }
+
+    /// Solves the SCF equations at `pos` (flat, Å), starting from `guess`.
+    pub fn solve(&self, pos: &[f64], guess: Option<&DMatrix<f64>>, opts: &ScfOptions) -> Result<Solution> {
+        let terms: Vec<PairTerms<f64>> =
+            self.pairs.par_iter().with_min_len(32).map(|&(i, j)| self.pair(i, j, std::array::from_fn(|k| pos[3 * j + k] - pos[3 * i + k]))).collect();
+        let (h, core) = self.core_hamiltonian(&terms);
+        if !core.is_finite() {
+            return Err(Error::InvalidArgument("AM1: coinciding atoms or invalid coordinates".into()));
+        }
+        let mut iterations = 0;
+        let starts = guess.into_iter().map(|g| (g.clone(), 0.0)).chain(LEVEL_SHIFTS.iter().map(|&s| (self.atomic_density(), s)));
+        for (p, shift) in starts {
+            if let Some(mut s) = self.attempt(&terms, &h, p, shift, opts, &mut iterations) {
+                s.core = core;
+                return Ok(s);
+            }
+        }
+        Err(Error::ForceField(format!("AM1: SCF not converged after {iterations} iterations")))
+    }
+
+    fn attempt(&self, terms: &[PairTerms<f64>], h: &DMatrix<f64>, mut p: DMatrix<f64>, shift: f64, opts: &ScfOptions, iterations: &mut usize) -> Option<Solution> {
+        let mut diis = Diis::default();
+        for _ in 0..opts.max_iters {
+            *iterations += 1;
+            let mut f = h.clone();
+            self.one_center(&p, &mut f);
+            self.two_center(terms, &p, &mut f);
+            let electronic = 0.5 * p.iter().zip(h.iter().zip(f.iter())).map(|(p, (h, f))| p * (h + f)).sum::<f64>();
+            let fp = &f * &p;
+            let err = &fp - fp.transpose();
+            let e = err.amax();
+            if !e.is_finite() {
+                return None;
+            }
+            // The first density need not be idempotent, so the commutator
+            // only counts once the density comes from a diagonalization.
+            if e < opts.tolerance && !diis.is_empty() {
+                let mut orbital_energies: Vec<f64> = f.symmetric_eigenvalues().iter().copied().collect();
+                orbital_energies.sort_by(f64::total_cmp);
+                return Some(Solution { density: p, orbital_energies, electronic, core: 0.0, iterations: *iterations });
+            }
+            let mut fx = diis.extrapolate(f, err);
+            if shift > 0.0 && e > 1e-3 {
+                // raises the virtual orbitals by `shift`
+                fx -= &p * (0.5 * shift);
+            }
+            p = self.density(fx);
+        }
+        None
+    }
+
+    fn density(&self, f: DMatrix<f64>) -> DMatrix<f64> {
+        let eig = f.symmetric_eigen();
+        let mut order: Vec<usize> = (0..self.norb).collect();
+        order.sort_by(|&a, &b| eig.eigenvalues[a].total_cmp(&eig.eigenvalues[b]));
+        let c = eig.eigenvectors.select_columns(&order[..self.nocc]);
+        let mut p = DMatrix::zeros(self.norb, self.norb);
+        p.gemm(2.0, &c, &c.transpose(), 0.0);
+        p
+    }
+
+    /// Adds the gradient of the total energy (kcal/mol/Å) to `grad`. The
+    /// density is stationary and the basis orthogonal, so only the explicit
+    /// dependence of the two-center terms on the coordinates contributes.
+    pub fn gradient(&self, pos: &[f64], p: &DMatrix<f64>, grad: &mut [f64]) {
+        let d: Vec<[f64; 3]> = self
+            .pairs
+            .par_iter()
+            .with_min_len(16)
+            .map(|&(i, j)| {
+                let t = self.pair(i, j, std::array::from_fn(|k| Dual::var(pos[3 * j + k] - pos[3 * i + k], k)));
+                self.pair_energy(i, j, &t, p).d
+            })
+            .collect();
+        for (&(i, j), d) in self.pairs.iter().zip(&d) {
+            for k in 0..3 {
+                grad[3 * i + k] -= d[k] * EV_KCAL;
+                grad[3 * j + k] += d[k] * EV_KCAL;
+            }
+        }
+    }
+
+    /// Two-center part of the energy (eV) for a fixed density.
+    fn pair_energy<T: Real>(&self, i: usize, j: usize, t: &PairTerms<T>, p: &DMatrix<f64>) -> T {
+        let (oi, oj) = (self.offset[i], self.offset[j]);
+        let (a, b) = (self.elements[i], self.elements[j]);
+        let (ni, nj) = (a.norb, b.norb);
+        let mut e = t.core;
+        for m in 0..ni {
+            for l in 0..nj {
+                e = e + t.beta[m][l] * (2.0 * p[(oi + m, oj + l)]);
+            }
+        }
+        // Coulomb and core attraction, then exchange, as weights of `w`
+        let (qi, qj) = (packed(p, oi, ni), packed(p, oj, nj));
+        let mut c = [[0.0; NPAIR]; NPAIR];
+        for (x, row) in c.iter_mut().enumerate() {
+            for (y, v) in row.iter_mut().enumerate() {
+                *v = qi[x] * qj[y];
+            }
+            row[0] -= b.core * qi[x];
+        }
+        for (v, q) in c[0].iter_mut().zip(&qj) {
+            *v -= a.core * q;
+        }
+        for m in 0..ni {
+            for n in 0..ni {
+                for l in 0..nj {
+                    for s in 0..nj {
+                        c[pair(m, n)][pair(l, s)] -= 0.5 * p[(oi + m, oj + l)] * p[(oi + n, oj + s)];
+                    }
+                }
+            }
+        }
+        for x in 0..ni * (ni + 1) / 2 {
+            for y in 0..nj * (nj + 1) / 2 {
+                e = e + t.w[x][y] * c[x][y];
+            }
+        }
+        e
+    }
+
+    /// Net atomic charges `Z - Σ P_μμ` (e).
+    pub fn charges(&self, p: &DMatrix<f64>) -> Vec<f64> {
+        self.elements.iter().zip(&self.offset).map(|(e, &o)| e.core - (0..e.norb).map(|k| p[(o + k, o + k)]).sum::<f64>()).collect()
+    }
+
+    /// Dipole moment (e·Å) relative to `origin`: point charges and the
+    /// atomic sp polarization.
+    pub fn dipole(&self, pos: &[f64], p: &DMatrix<f64>, origin: [f64; 3]) -> [f64; 3] {
+        let q = self.charges(p);
+        let mut mu = [0.0; 3];
+        for (i, (e, &o)) in self.elements.iter().zip(&self.offset).enumerate() {
+            for k in 0..3 {
+                mu[k] += q[i] * (pos[3 * i + k] - origin[k]);
+                if e.norb == 4 {
+                    mu[k] -= 2.0 * e.d1 * BOHR * p[(o, o + k + 1)];
+                }
+            }
+        }
+        mu
+    }
+}
+
+/// Packed density block of an atom, off-diagonal elements counted twice.
+fn packed(p: &DMatrix<f64>, o: usize, n: usize) -> [f64; NPAIR] {
+    let mut q = [0.0; NPAIR];
+    for m in 0..n {
+        for l in 0..m {
+            q[pair(m, l)] = 2.0 * p[(o + m, o + l)];
+        }
+        q[pair(m, m)] = p[(o + m, o + m)];
+    }
+    q
+}
+
+/// Pulay's direct inversion of the iterative subspace.
+#[derive(Default)]
+struct Diis {
+    f: Vec<DMatrix<f64>>,
+    e: Vec<DMatrix<f64>>,
+}
+
+impl Diis {
+    fn is_empty(&self) -> bool {
+        self.f.is_empty()
+    }
+
+    fn extrapolate(&mut self, f: DMatrix<f64>, e: DMatrix<f64>) -> DMatrix<f64> {
+        if self.f.len() == DIIS_SIZE {
+            self.f.remove(0);
+            self.e.remove(0);
+        }
+        self.f.push(f);
+        self.e.push(e);
+        while self.f.len() > 1 {
+            let n = self.f.len();
+            let mut b = DMatrix::from_element(n + 1, n + 1, 1.0);
+            b[(n, n)] = 0.0;
+            for i in 0..n {
+                for j in 0..=i {
+                    let v = self.e[i].dot(&self.e[j]);
+                    b[(i, j)] = v;
+                    b[(j, i)] = v;
+                }
+            }
+            // scaled so that the system stays well conditioned near convergence
+            let s = b[(n - 1, n - 1)].max(f64::MIN_POSITIVE);
+            b.view_mut((0, 0), (n, n)).scale_mut(1.0 / s);
+            let mut rhs = nalgebra::DVector::zeros(n + 1);
+            rhs[n] = 1.0;
+            match b.lu().solve(&rhs) {
+                Some(c) if c.iter().take(n).all(|x| x.is_finite() && x.abs() < 1e3) => {
+                    let mut out = DMatrix::zeros(self.f[0].nrows(), self.f[0].ncols());
+                    for (f, &c) in self.f.iter().zip(c.iter()) {
+                        out.zip_apply(f, |o, x| *o += c * x);
+                    }
+                    return out;
+                }
+                _ => {
+                    self.f.remove(0);
+                    self.e.remove(0);
+                }
+            }
+        }
+        self.f[0].clone()
+    }
+}

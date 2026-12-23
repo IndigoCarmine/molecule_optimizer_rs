@@ -95,7 +95,7 @@ fn engine(interval: Duration) -> Engine {
 fn endless_minimize_runs_past_convergence_until_break() {
     let mol = butane();
     let ff = Springs { delay: Duration::ZERO }.build(&mol, &[]).unwrap();
-    for alg in [Algorithm::Bfgs, Algorithm::Lbfgs(5)] {
+    for alg in [Algorithm::Bfgs, Algorithm::Lbfgs(5), Algorithm::Ef] {
         let mut p0 = mol.flat_coords();
         let normal = minimize(&ff, &mut p0, &MinimizeOptions { max_iters: 5000, algorithm: alg, ..Default::default() }, &mut NoObserver);
         assert_eq!(normal.status, MinimizeStatus::Converged, "{alg:?}");
@@ -134,7 +134,7 @@ fn negative_force_tol_is_endless() {
 async fn endless_job_streams_frames_and_stops_promptly_on_cancel() {
     let mol = Arc::new(butane());
     let normal = molecule_optimizer_rs::calc::optimize::optimize(&mol, &Springs { delay: Duration::ZERO }, &OptimizeOptions::default()).unwrap();
-    for alg in [Algorithm::Bfgs, Algorithm::Lbfgs(5)] {
+    for alg in [Algorithm::Bfgs, Algorithm::Lbfgs(5), Algorithm::Ef] {
         let eng = engine(Duration::from_millis(1));
         let mut opts = OptimizeOptions::default();
         opts.minimize.force_tol = 0.0;
@@ -250,7 +250,7 @@ async fn multi_structure_calculations_are_never_endless() {
 fn minimize_with_non_endless_stops_with_zero_force_tol() {
     let mol = butane();
     let ff = Springs { delay: Duration::ZERO }.build(&mol, &[]).unwrap();
-    for alg in [Algorithm::Bfgs, Algorithm::Lbfgs(5)] {
+    for alg in [Algorithm::Bfgs, Algorithm::Lbfgs(5), Algorithm::Ef] {
         let mut p = mol.flat_coords();
         let opts = MinimizeOptions { max_iters: 40, force_tol: 0.0, algorithm: alg, ..Default::default() };
         let r = molecule_optimizer_rs::optim::minimize_with(&ff, &mut p, &opts, false, &mut NoObserver);

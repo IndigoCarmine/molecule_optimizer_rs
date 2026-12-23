@@ -7,8 +7,9 @@ The force fields (UFF, MMFF94/MMFF94s), the BFGS minimizer and the distance-geom
 ## Features
 
 - **Force fields**: UFF, MMFF94 / MMFF94s and GAFF (1.81, 2.11, 2.2.30) with analytic gradients, energy breakdown by term, distance / angle / dihedral / position constraints, and user-defined terms (`ff::custom`).
+- **Semi-empirical QM** (`mopac`): AM1 heat of formation, analytic gradient, atomic charges, dipole and orbital energies for closed-shell molecules, usable everywhere a force field is.
 - **Fast exact path**: `FastBuilder` compiles a force field into SIMD-friendly tables (AVX selected at runtime), giving the same energies as the reference path at lower cost; an optional approximate nonbonded mode (cutoffs, reaction field / PME) is available for large systems, with an optional GPU backend (`gpu` feature, wgpu).
-- **Minimization**: RDKit's BFGS (line search, gradient scaling and convergence criteria), L-BFGS for large systems.
+- **Minimization**: RDKit's BFGS (line search, gradient scaling and convergence criteria), L-BFGS for large systems, MOPAC's eigenvector following (EF) for expensive energy functions.
 - **Conformers**: ETKDG (v1/v2/v3) embedding, conformer search with pruning, relaxed coordinate scans.
 - **Async jobs**: every calculation runs on a dedicated rayon pool through `tasks::Engine`; a `JobHandle` gives snapshots, progress, cancellation and a `Stream` of intermediate structures.
 - **2D depiction**: `depict::compute_2d_coords`, a port of RDKit's `Compute2DCoords` (ring systems, E/Z double bonds, collision removal, canonical orientation, fixed-atom coordinate maps, random flip sampling).
@@ -35,6 +36,25 @@ let ff = builder.build(&mol, &[])?;
 - Partial charges are supplied by the caller (the paper uses RESP or AM1-BCC charges). Without charges there is no electrostatic term and `assign` reports a warning.
 - Bond and angle parameters missing from the table are estimated with the empirical rules of the paper (eqs. 3-6); torsions fall back to the entry of the equivalent paired types or of the basic types. `GaffAssignment` lists every such term.
 - 1-4 interactions are scaled by 1/2 (van der Waals) and 1/1.2 (electrostatics); there is no cutoff. `FastBuilder` works in exact mode; the approximate non-bonded mode and soft-core potentials do not support GAFF yet.
+
+## AM1 (MOPAC)
+
+`mopac` contains the AM1 method and the EF geometry optimizer of [OpenMOPAC](https://github.com/openmopac/mopac) in pure Rust.
+
+```rust
+use molecule_optimizer_rs::{calc, mopac::{Am1Builder, single_point}, optim::MinimizeOptions};
+
+let am1 = Am1Builder::default();      // charge = sum of the formal charges
+let opts = calc::OptimizeOptions { minimize: MinimizeOptions::mopac(), ..Default::default() };
+mol.coords = calc::optimize::optimize(&mol, &am1, &opts)?.coords;
+let r = single_point(&mol, &am1)?;    // r.heat_of_formation, r.charges, r.dipole, ...
+```
+
+- Elements: H, C, N, O, F, Si, P, S, Cl, Br, I; closed shells only; all hydrogens must be explicit atoms.
+- `charges` are MOPAC's "net atomic charges". They are the starting point of AM1-BCC, not AM1-BCC charges: the bond charge corrections are not implemented, so do not pass them to `GaffBuilder` as they are.
+- Use `MinimizeOptions::mopac()` for optimizations. The default options (RDKit's BFGS) take a first step proportional to the gradient, which can pull small molecules such as I2 apart.
+- MOPAC adds a small torsion term to peptide bonds unless `NOMM` is given; here it is off unless `peptide_correction` is set.
+- Checked against OpenMOPAC 23.2: `tests/mopac_reference.rs`. On the benchmark set (109 molecules, up to 76 atoms) the charges agree within 4e-4 e.
 
 ## Usage
 
@@ -171,4 +191,4 @@ cargo test --release
 
 ## License
 
-BSD 3-Clause (see `LICENSE`). Large parts are ports of RDKit, also BSD 3-Clause; see `LICENSE-RDKIT.txt`.
+BSD 3-Clause (see `LICENSE`). Large parts are ports of RDKit, also BSD 3-Clause; see `LICENSE-RDKIT.txt`. The AM1 parameters (`src/data/mopac/`), parts of `src/mopac/` and `src/optim/ef.rs` are derived from OpenMOPAC, Copyright 2021 Virginia Polytechnic Institute and State University, Apache License 2.0; see `LICENSE-MOPAC.txt`.

@@ -17,7 +17,8 @@
 //! [OpenMOPAC](https://github.com/openmopac/mopac) (Apache-2.0, Copyright
 //! 2021 Virginia Polytechnic Institute and State University, see
 //! `LICENSE-MOPAC.txt`); the integrals and the SCF are written from the
-//! published equations. Modified: only the sp part, translated to Rust.
+//! published equations with the OpenMOPAC sources as a reference. Modified:
+//! only the sp part, translated to Rust.
 //!
 //! ```
 //! use molecule_optimizer_rs::mopac::{Am1Builder, single_point};

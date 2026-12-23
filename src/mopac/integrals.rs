@@ -4,7 +4,10 @@
 //! Chim. Acta* **46**, 89 (1977) (multipole model of the two-electron
 //! integrals), R. S. Mulliken et al., *J. Chem. Phys.* **17**, 1248 (1949)
 //! (Slater overlaps) and M. J. S. Dewar et al., *J. Am. Chem. Soc.* **107**,
-//! 3902 (1985) (AM1 core repulsion); conventions checked against OpenMOPAC.
+//! 3902 (1985) (AM1 core repulsion), with
+//! OpenMOPAC (`src/integrals`; Apache-2.0, Copyright 2021 Virginia
+//! Polytechnic Institute and State University, see `LICENSE-MOPAC.txt`) as
+//! the reference for conventions and details.
 
 use super::num::Real;
 use super::params::{BOHR, Element, HARTREE_EV};

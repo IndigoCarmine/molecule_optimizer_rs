@@ -1,4 +1,9 @@
 //! Closed-shell AM1 SCF: Fock matrix, DIIS, energy and analytic gradient.
+//!
+//! Written from the published equations with OpenMOPAC (`hcore.F90`,
+//! `fock1.F90` and others; Apache-2.0, Copyright 2021 Virginia Polytechnic
+//! Institute and State University, see `LICENSE-MOPAC.txt`) as the reference
+//! for conventions and details.
 
 use super::integrals::{Multipoles, NPAIR, Overlaps, PairTerms, pair, pair_terms};
 use super::num::{Dual, Real};

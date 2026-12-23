@@ -3,6 +3,13 @@ BSD 3-Clause License
 Copyright (c) 2026, molecule_optimizer_rs contributors
 Portions Copyright (c) 2006-2015, Rational Discovery LLC, Greg Landrum, and
 Julie Penzotti and others (RDKit; see LICENSE-RDKIT.txt)
+
+Some files are derived from works under other licenses, as stated in them:
+- OpenMOPAC, Copyright 2021 Virginia Polytechnic Institute and State
+  University, Apache License 2.0 (see LICENSE-MOPAC.txt): src/mopac/,
+  src/optim/ef.rs, src/data/mopac/am1.tsv
+- openff-recharge, Copyright (c) 2020 Simon Boothroyd, MIT License (see
+  LICENSE-OPENFF-RECHARGE.txt): src/mopac/bcc.rs, src/data/mopac/bcc.tsv
 All rights reserved.
 
 Redistribution and use in source and binary forms, with or without

@@ -15,7 +15,11 @@ pub(crate) const NPAIR: usize = 10;
 /// Packed index of the orbital pair `(i, j)` (lower triangle by rows).
 #[inline(always)]
 pub(crate) fn pair(i: usize, j: usize) -> usize {
-    if i >= j { i * (i + 1) / 2 + j } else { j * (j + 1) / 2 + i }
+    if i >= j {
+        i * (i + 1) / 2 + j
+    } else {
+        j * (j + 1) / 2 + i
+    }
 }
 
 /// Two-center integrals of an atom pair in the molecular frame (eV).
@@ -72,7 +76,9 @@ fn poly_mul(a: &Poly, b: &[(usize, usize, f64)]) -> Poly {
 
 impl OverlapPoly {
     fn new((na, za): (usize, f64), (nb, zb): (usize, f64), a: Ang, b: Ang) -> Self {
-        let norm = |n: usize, z: f64| (2.0 * z).powf(n as f64 + 0.5) / (1..=2 * n).map(|k| k as f64).product::<f64>().sqrt();
+        let norm = |n: usize, z: f64| {
+            (2.0 * z).powf(n as f64 + 0.5) / (1..=2 * n).map(|k| k as f64).product::<f64>().sqrt()
+        };
         // spheroidal coordinates: r_a = R/2 (ξ+η), r_b = R/2 (ξ-η),
         // dV = (R/2)³ (ξ²-η²) dξ dη dφ
         let plus = [(1, 0, 1.0), (0, 1, 1.0)];
@@ -107,9 +113,20 @@ impl OverlapPoly {
         }
         let mut terms = Vec::new();
         for (i, row) in p.iter().enumerate() {
-            terms.extend(row.iter().enumerate().filter(|(_, c)| **c != 0.0).map(|(j, &c)| (i, j, c)));
+            terms.extend(
+                row.iter()
+                    .enumerate()
+                    .filter(|(_, c)| **c != 0.0)
+                    .map(|(j, &c)| (i, j, c)),
+            );
         }
-        OverlapPoly { norm: norm(na, za) * norm(nb, zb) * angular, power: (na + nb + 1) as i32, za, zb, terms }
+        OverlapPoly {
+            norm: norm(na, za) * norm(nb, zb) * angular,
+            power: (na + nb + 1) as i32,
+            za,
+            zb,
+            terms,
+        }
     }
 
     /// Overlap at the distance `r` (bohr).
@@ -177,7 +194,13 @@ impl Overlaps {
             let z = |e: &Element, g: Ang| (e.n, e.zeta[(g != Ang::S) as usize]);
             ok.then(|| OverlapPoly::new(z(a, x), z(b, y), x, y))
         };
-        Overlaps([mk(Ang::S, Ang::S), mk(Ang::S, Ang::Sigma), mk(Ang::Sigma, Ang::S), mk(Ang::Sigma, Ang::Sigma), mk(Ang::Pi, Ang::Pi)])
+        Overlaps([
+            mk(Ang::S, Ang::S),
+            mk(Ang::S, Ang::Sigma),
+            mk(Ang::Sigma, Ang::S),
+            mk(Ang::Sigma, Ang::Sigma),
+            mk(Ang::Pi, Ang::Pi),
+        ])
     }
 
     /// `[ss, sσ, σs, σσ, ππ]` at the distance `r` (bohr).
@@ -212,13 +235,30 @@ impl Multipoles {
             p[i + 1] = s;
             p
         };
-        let linear = |i: usize| m(2, vec![axis(i, 2.0 * g, 0.25), axis(i, -2.0 * g, 0.25), axis(i, 0.0, -0.5)]);
+        let linear = |i: usize| {
+            m(
+                2,
+                vec![
+                    axis(i, 2.0 * g, 0.25),
+                    axis(i, -2.0 * g, 0.25),
+                    axis(i, 0.0, -0.5),
+                ],
+            )
+        };
         Multipoles {
             q: m(0, vec![[1.0, 0.0, 0.0, 0.0]]),
             dip_z: m(1, vec![axis(2, d, 0.5), axis(2, -d, -0.5)]),
             dip_x: m(1, vec![axis(0, d, 0.5), axis(0, -d, -0.5)]),
             quad: [linear(0), linear(1), linear(2)],
-            quad_xz: m(2, vec![[0.25, g, 0.0, g], [-0.25, g, 0.0, -g], [-0.25, -g, 0.0, g], [0.25, -g, 0.0, -g]]),
+            quad_xz: m(
+                2,
+                vec![
+                    [0.25, g, 0.0, g],
+                    [-0.25, g, 0.0, -g],
+                    [-0.25, -g, 0.0, g],
+                    [0.25, -g, 0.0, -g],
+                ],
+            ),
         }
     }
 }
@@ -257,18 +297,40 @@ const YZ: usize = 8;
 const ZZ: usize = 9;
 
 /// Integrals `(pair on A | pair on B)` in the local frame (z from A to B).
-fn local_w<T: Real>(a: &Multipoles, b: &Multipoles, pa: bool, pb: bool, r: T) -> [[T; NPAIR]; NPAIR] {
+fn local_w<T: Real>(
+    a: &Multipoles,
+    b: &Multipoles,
+    pa: bool,
+    pb: bool,
+    r: T,
+) -> [[T; NPAIR]; NPAIR] {
     let zero = T::cst(0.0);
     let mut w = [[zero; NPAIR]; NPAIR];
     // distributions without angular momentum about z
     let mut t = [[zero; 4]; 4];
-    for (i, x) in a.axial().into_iter().enumerate().take(if pa { 4 } else { 1 }) {
-        for (j, y) in b.axial().into_iter().enumerate().take(if pb { 4 } else { 1 }) {
+    for (i, x) in a
+        .axial()
+        .into_iter()
+        .enumerate()
+        .take(if pa { 4 } else { 1 })
+    {
+        for (j, y) in b
+            .axial()
+            .into_iter()
+            .enumerate()
+            .take(if pb { 4 } else { 1 })
+        {
             t[i][j] = interact(x, y, r);
         }
     }
     // pairs as combinations of the multipoles above
-    let combos: [(usize, &[usize]); 5] = [(SS, &[0]), (SZ, &[1]), (XX, &[0, 2]), (YY, &[0, 2]), (ZZ, &[0, 3])];
+    let combos: [(usize, &[usize]); 5] = [
+        (SS, &[0]),
+        (SZ, &[1]),
+        (XX, &[0, 2]),
+        (YY, &[0, 2]),
+        (ZZ, &[0, 3]),
+    ];
     for (p, mp) in combos.iter().take(if pa { 5 } else { 1 }) {
         for (q, mq) in combos.iter().take(if pb { 5 } else { 1 }) {
             let mut s = zero;
@@ -306,13 +368,19 @@ fn local_w<T: Real>(a: &Multipoles, b: &Multipoles, pa: bool, pb: bool, r: T) ->
 /// `frame[axis][component]`.
 fn frame<T: Real>(v: [T; 3], r: T) -> [[T; 3]; 3] {
     let z = v.map(|c| c / r);
-    let k = (0..3).min_by(|&i, &j| z[i].val().abs().total_cmp(&z[j].val().abs())).unwrap_or(0);
+    let k = (0..3)
+        .min_by(|&i, &j| z[i].val().abs().total_cmp(&z[j].val().abs()))
+        .unwrap_or(0);
     // x = e_k - (e_k·z) z, normalized
     let mut x: [T; 3] = std::array::from_fn(|i| -(z[k] * z[i]));
     x[k] = x[k] + 1.0;
     let n = (x[0] * x[0] + x[1] * x[1] + x[2] * x[2]).sqrt();
     let x = x.map(|c| c / n);
-    let y = [z[1] * x[2] - z[2] * x[1], z[2] * x[0] - z[0] * x[2], z[0] * x[1] - z[1] * x[0]];
+    let y = [
+        z[1] * x[2] - z[2] * x[1],
+        z[2] * x[0] - z[0] * x[2],
+        z[0] * x[1] - z[1] * x[0],
+    ];
     [x, y, z]
 }
 
@@ -344,7 +412,11 @@ fn core_repulsion<T: Real>(a: &Element, b: &Element, r: T, ssss: T) -> T {
     let term = |e: &Element, other: &Element| {
         let x = (r * -e.alp).exp();
         // N-H and O-H
-        if other.z == 1 && (e.z == 7 || e.z == 8) { r * x } else { x }
+        if other.z == 1 && (e.z == 7 || e.z == 8) {
+            r * x
+        } else {
+            x
+        }
     };
     let mut g = T::cst(0.0);
     for [k, l, m] in a.gauss.iter().chain(&b.gauss) {
@@ -355,7 +427,14 @@ fn core_repulsion<T: Real>(a: &Element, b: &Element, r: T, ssss: T) -> T {
 }
 
 /// All two-center terms of the atoms `a` at the origin and `b` at `v` (Å).
-pub(crate) fn pair_terms<T: Real>(a: &Element, b: &Element, ma: &Multipoles, mb: &Multipoles, ov: &Overlaps, v: [T; 3]) -> PairTerms<T> {
+pub(crate) fn pair_terms<T: Real>(
+    a: &Element,
+    b: &Element,
+    ma: &Multipoles,
+    mb: &Multipoles,
+    ov: &Overlaps,
+    v: [T; 3],
+) -> PairTerms<T> {
     let zero = T::cst(0.0);
     let v = v.map(|c| c * (1.0 / BOHR));
     let r = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();

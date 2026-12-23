@@ -20,12 +20,19 @@ struct Case {
 }
 
 fn floats(v: &Value) -> Vec<f64> {
-    v.as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect()
+    v.as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_f64().unwrap())
+        .collect()
 }
 
 fn max_diff(a: &[f64], b: &[f64]) -> f64 {
     assert_eq!(a.len(), b.len());
-    a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max)
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0, f64::max)
 }
 
 fn cases() -> Vec<Case> {
@@ -33,12 +40,25 @@ fn cases() -> Vec<Case> {
     all.into_iter()
         .map(|v| {
             let mut mol = Molecule::new();
-            for (z, p) in v["z"].as_array().unwrap().iter().zip(v["xyz"].as_array().unwrap()) {
+            for (z, p) in v["z"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .zip(v["xyz"].as_array().unwrap())
+            {
                 let p = floats(p);
                 mol.add_atom(Atom::new(z.as_u64().unwrap() as u8), [p[0], p[1], p[2]]);
             }
-            let am1 = Am1Builder { charge: Some(v["charge"].as_i64().unwrap() as i32), ..Default::default() };
-            Case { name: v["name"].as_str().unwrap().into(), mol, am1, v }
+            let am1 = Am1Builder {
+                charge: Some(v["charge"].as_i64().unwrap() as i32),
+                ..Default::default()
+            };
+            Case {
+                name: v["name"].as_str().unwrap().into(),
+                mol,
+                am1,
+                v,
+            }
         })
         .collect()
 }
@@ -48,9 +68,19 @@ fn single_points() {
     let mut bad = Vec::new();
     for c in cases() {
         let r = single_point(&c.mol, &c.am1).unwrap();
-        let mm = single_point(&c.mol, &Am1Builder { peptide_correction: true, ..c.am1.clone() }).unwrap();
+        let mm = single_point(
+            &c.mol,
+            &Am1Builder {
+                peptide_correction: true,
+                ..c.am1.clone()
+            },
+        )
+        .unwrap();
         // MOPAC prints a window of the orbitals around the HOMO
-        let (eig, nocc) = (floats(&c.v["eigenvalues"]), c.v["nocc"].as_u64().unwrap() as usize);
+        let (eig, nocc) = (
+            floats(&c.v["eigenvalues"]),
+            c.v["nocc"].as_u64().unwrap() as usize,
+        );
         let first = r.num_occupied - nocc;
         let g: Vec<f64> = r.gradient.concat();
         let d = [
@@ -61,8 +91,16 @@ fn single_points() {
             max_diff(&r.orbital_energies[first..first + eig.len()], &eig),
             max_diff(&r.dipole, &floats(&c.v["dipole"])),
         ];
-        println!("{:20} it {:3} {}", c.name, r.scf_iterations, d.map(|x| format!("{x:.0e}")).join(" "));
-        if d.iter().zip([1e-3, 1e-3, 1e-4, 0.2, 1e-3, 1e-3]).any(|(d, t)| d.is_nan() || *d >= t) {
+        println!(
+            "{:20} it {:3} {}",
+            c.name,
+            r.scf_iterations,
+            d.map(|x| format!("{x:.0e}")).join(" ")
+        );
+        if d.iter()
+            .zip([1e-3, 1e-3, 1e-4, 0.2, 1e-3, 1e-3])
+            .any(|(d, t)| d.is_nan() || *d >= t)
+        {
             bad.push(c.name);
         }
     }
@@ -71,24 +109,45 @@ fn single_points() {
 
 #[test]
 fn optimizations() {
-    let opts = OptimizeOptions { minimize: MinimizeOptions { force_tol: 0.01, ..MinimizeOptions::mopac() }, ..Default::default() };
+    let opts = OptimizeOptions {
+        minimize: MinimizeOptions {
+            force_tol: 0.01,
+            ..MinimizeOptions::mopac()
+        },
+        ..Default::default()
+    };
     let run = |c: &Case| {
         let e0 = c.v["opt_heat"].as_f64().unwrap();
         // the structure optimized by MOPAC
         let mut m = c.mol.clone();
         m.set_flat_coords(&floats(&c.v["opt_xyz"]));
         let r = single_point(&m, &c.am1).unwrap();
-        let gnorm = r.gradient.concat().iter().map(|x| x * x).sum::<f64>().sqrt();
+        let gnorm = r
+            .gradient
+            .concat()
+            .iter()
+            .map(|x| x * x)
+            .sum::<f64>()
+            .sqrt();
         let dq = max_diff(&r.charges, &floats(&c.v["opt_charges"]));
         let t = std::time::Instant::now();
         let ef = calc::optimize::optimize(&c.mol, &c.am1, &opts).unwrap();
         println!(
             "{:20} at MOPAC's minimum dE {:+.0e} dq {dq:.0e} |g| {gnorm:.3}; EF {:?} {:3} {:+.0e} {:.2} s",
-            c.name, r.heat_of_formation - e0, ef.status, ef.iterations, ef.energy - e0, t.elapsed().as_secs_f64()
+            c.name,
+            r.heat_of_formation - e0,
+            ef.status,
+            ef.iterations,
+            ef.energy - e0,
+            t.elapsed().as_secs_f64()
         );
         // the water dimer ends in another shallow minimum
         let max = if c.name == "water_dimer" { 0.2 } else { 2e-3 };
-        let ok = (r.heat_of_formation - e0).abs() < 1e-3 && dq < 1e-4 && gnorm < 0.3 && ef.status == MinimizeStatus::Converged && ef.energy - e0 < max;
+        let ok = (r.heat_of_formation - e0).abs() < 1e-3
+            && dq < 1e-4
+            && gnorm < 0.3
+            && ef.status == MinimizeStatus::Converged
+            && ef.energy - e0 < max;
         (!ok).then(|| c.name.clone())
     };
     let bad: Vec<String> = cases().par_iter().filter_map(run).collect();

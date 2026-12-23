@@ -102,10 +102,14 @@ impl Am1Builder {
             return Err(Error::InvalidArgument("molecule has no coordinates".into()));
         }
         if mol.has_hidden_hydrogens() {
-            return Err(Error::InvalidArgument("AM1 needs all hydrogens as explicit atoms".into()));
+            return Err(Error::InvalidArgument(
+                "AM1 needs all hydrogens as explicit atoms".into(),
+            ));
         }
         let z: Vec<u8> = mol.atoms().iter().map(|a| a.atomic_num).collect();
-        let charge = self.charge.unwrap_or_else(|| mol.atoms().iter().map(|a| a.formal_charge as i32).sum());
+        let charge = self
+            .charge
+            .unwrap_or_else(|| mol.atoms().iter().map(|a| a.formal_charge as i32).sum());
         Hamiltonian::new(&z, charge)
     }
 }
@@ -117,7 +121,11 @@ impl ForceFieldBuilder for Am1Builder {
 
     fn build(&self, mol: &Molecule, constraints: &[Constraint]) -> Result<ContribForceField> {
         let mut ff = ContribForceField::new(mol.num_atoms(), 3);
-        ff.add_contrib(Box::new(Am1Contrib { h: self.hamiltonian(mol)?, opts: self.scf.clone(), last: Mutex::new(None) }));
+        ff.add_contrib(Box::new(Am1Contrib {
+            h: self.hamiltonian(mol)?,
+            opts: self.scf.clone(),
+            last: Mutex::new(None),
+        }));
         if self.peptide_correction {
             ff.add_contribs(peptide::terms(mol));
         }
@@ -141,7 +149,14 @@ pub fn single_point(mol: &Molecule, builder: &Am1Builder) -> Result<Am1Result> {
         heat += t.energy_grad(&pos, &mut g);
     }
     let mass: f64 = mol.atoms().iter().map(|a| a.mass()).sum();
-    let com = std::array::from_fn(|k| mol.atoms().iter().zip(&mol.coords).map(|(a, x)| a.mass() * x[k]).sum::<f64>() / mass);
+    let com = std::array::from_fn(|k| {
+        mol.atoms()
+            .iter()
+            .zip(&mol.coords)
+            .map(|(a, x)| a.mass() * x[k])
+            .sum::<f64>()
+            / mass
+    });
     Ok(Am1Result {
         heat_of_formation: heat,
         electronic_energy: s.electronic,
@@ -179,8 +194,15 @@ impl Am1Contrib {
         {
             return last;
         }
-        let s: Solution = self.h.solve(pos, last.as_ref().map(|s| &s.density), &self.opts).ok()?;
-        let s = State { pos: pos.to_vec(), heat: self.h.heat(&s), density: s.density };
+        let s: Solution = self
+            .h
+            .solve(pos, last.as_ref().map(|s| &s.density), &self.opts)
+            .ok()?;
+        let s = State {
+            pos: pos.to_vec(),
+            heat: self.h.heat(&s),
+            density: s.density,
+        };
         *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(s.clone());
         Some(s)
     }

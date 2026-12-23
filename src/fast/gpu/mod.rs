@@ -48,4 +48,5 @@ mod util;
 pub use batch::GpuBatch;
 pub use context::{GpuContext, GpuContextOptions, enumerate_adapters};
 pub use fft::GpuFft3d;
+pub(crate) use nonbonded::build_gpu_nonbonded_with;
 pub use nonbonded::{WgpuNonbonded, build_gpu_nonbonded};

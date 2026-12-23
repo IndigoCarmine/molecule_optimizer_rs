@@ -4,7 +4,7 @@
 //! functor in `Code/ForceField/ForceField.cpp` (BSD-3-Clause,
 //! Copyright (C) 2004-2008 Greg Landrum and Rational Discovery LLC).
 
-use super::{IterationInfo, MinimizeOptions, MinimizeResult, MinimizeStatus, Observer};
+use super::{Algorithm, IterationInfo, MinimizeOptions, MinimizeResult, MinimizeStatus, Observer};
 use crate::ff::ForceField;
 use std::ops::ControlFlow;
 
@@ -19,7 +19,7 @@ const MAX_ITER_LINEAR_SEARCH: usize = 1000;
 /// by 0.1 and halves further while any component exceeds 10. Returns the
 /// scale factor applied.
 fn calc_grad(ff: &dyn ForceField, pos: &[f64], grad: &mut [f64], scaling: bool) -> f64 {
-    ff.energy_grad(pos, grad);
+    ff.gradient(pos, grad);
     if !scaling {
         return 1.0;
     }
@@ -40,8 +40,14 @@ fn calc_grad(ff: &dyn ForceField, pos: &[f64], grad: &mut [f64], scaling: bool) 
     scale
 }
 
-/// Returns `(resCode, newVal)`; `new_pt` receives the new point.
-/// resCode: 0 success, 1 step too small, -1 bad direction.
+/// Returns the status, energy and accepted step size. `new_pt` receives the
+/// new point. Status is 0 on success, 1 for a step too small, or -1 for a
+/// bad direction. Failed searches return a step size of zero.
+///
+/// `point_step = Some((d, cap))` (from [`ForceField::max_point_step`], `d`
+/// the dimension of a point) additionally scales `dir` so that no point
+/// moves farther than `cap`. The RDKit search starts at `initial_lambda = 1.0`.
+#[allow(clippy::too_many_arguments)]
 fn linear_search(
     ff: &dyn ForceField,
     old_pt: &[f64],
@@ -50,7 +56,9 @@ fn linear_search(
     dir: &mut [f64],
     new_pt: &mut [f64],
     max_step: f64,
-) -> (i32, f64) {
+    point_step: Option<(usize, f64)>,
+    initial_lambda: f64,
+) -> (i32, f64, f64) {
     let dim = old_pt.len();
     let mut new_val = old_val;
     let sum = dir.iter().map(|d| d * d).sum::<f64>().sqrt();
@@ -59,10 +67,22 @@ fn linear_search(
             *d *= max_step / sum;
         }
     }
+    if let Some((pd, cap)) = point_step {
+        let longest = dir
+            .chunks(pd)
+            .map(|c| c.iter().map(|d| d * d).sum::<f64>())
+            .fold(0.0, f64::max)
+            .sqrt();
+        if longest > cap {
+            for d in dir.iter_mut() {
+                *d *= cap / longest;
+            }
+        }
+    }
     let slope: f64 = dir.iter().zip(grad).map(|(d, g)| d * g).sum();
     if slope >= 0.0 {
         new_pt.copy_from_slice(old_pt);
-        return (-1, old_val);
+        return (-1, old_val, 0.0);
     }
     let mut test: f64 = 0.0;
     for i in 0..dim {
@@ -72,29 +92,31 @@ fn linear_search(
         }
     }
     let lambda_min = MOVETOL / test;
-    let mut lambda = 1.0;
+    let mut lambda = initial_lambda.max(lambda_min.min(1.0));
     let mut lambda2 = 0.0;
     let mut val2 = 0.0;
     let mut it = 0;
     while it < MAX_ITER_LINEAR_SEARCH {
         if lambda < lambda_min {
             new_pt.copy_from_slice(old_pt);
-            return (1, old_val);
+            return (1, old_val, 0.0);
         }
         for i in 0..dim {
             new_pt[i] = old_pt[i] + lambda * dir[i];
         }
         new_val = ff.energy(new_pt);
         if new_val - old_val <= FUNCTOL * lambda * slope {
-            return (0, new_val);
+            return (0, new_val, lambda);
         }
         let tmp_lambda = if it == 0 {
-            -slope / (2.0 * (new_val - old_val - slope))
+            // Minimize the quadratic through f(0), f'(0) and f(lambda).
+            -slope * lambda * lambda / (2.0 * (new_val - old_val - lambda * slope))
         } else {
             let rhs1 = new_val - old_val - lambda * slope;
             let rhs2 = val2 - old_val - lambda2 * slope;
             let a = (rhs1 / (lambda * lambda) - rhs2 / (lambda2 * lambda2)) / (lambda - lambda2);
-            let b = (-lambda2 * rhs1 / (lambda * lambda) + lambda * rhs2 / (lambda2 * lambda2)) / (lambda - lambda2);
+            let b = (-lambda2 * rhs1 / (lambda * lambda) + lambda * rhs2 / (lambda2 * lambda2))
+                / (lambda - lambda2);
             let mut t = if a == 0.0 {
                 -slope / (2.0 * b)
             } else {
@@ -115,15 +137,25 @@ fn linear_search(
         lambda2 = lambda;
         val2 = new_val;
         // NaN-safe: fall back to halving
-        lambda = if tmp_lambda.is_finite() { tmp_lambda.max(0.1 * lambda) } else { 0.5 * lambda };
+        lambda = if tmp_lambda.is_finite() {
+            tmp_lambda.max(0.1 * lambda)
+        } else {
+            0.5 * lambda
+        };
         it += 1;
     }
     new_pt.copy_from_slice(old_pt);
     let _ = new_val;
-    (1, old_val)
+    (1, old_val, 0.0)
 }
 
-fn grad_converged(grad: &[f64], pos: &[f64], func_val: f64, grad_scale: f64, grad_tol: f64) -> bool {
+fn grad_converged(
+    grad: &[f64],
+    pos: &[f64],
+    func_val: f64,
+    grad_scale: f64,
+    grad_tol: f64,
+) -> bool {
     let term = (func_val.abs() * grad_scale).max(1.0);
     let mut test: f64 = 0.0;
     for i in 0..grad.len() {
@@ -132,8 +164,22 @@ fn grad_converged(grad: &[f64], pos: &[f64], func_val: f64, grad_scale: f64, gra
     test / term < grad_tol
 }
 
-fn notify(observer: &mut dyn Observer, iteration: usize, pos: &[f64], energy: f64, grad: &[f64]) -> bool {
-    matches!(observer.on_iteration(&IterationInfo { iteration, pos, energy, grad }), ControlFlow::Break(()))
+fn notify(
+    observer: &mut dyn Observer,
+    iteration: usize,
+    pos: &[f64],
+    energy: f64,
+    grad: &[f64],
+) -> bool {
+    matches!(
+        observer.on_iteration(&IterationInfo {
+            iteration,
+            pos,
+            energy,
+            grad
+        }),
+        ControlFlow::Break(())
+    )
 }
 
 /// Endless mode ([`MinimizeOptions::is_endless`]): the line search could not
@@ -142,7 +188,14 @@ fn notify(observer: &mut dyn Observer, iteration: usize, pos: &[f64], energy: f6
 /// a restart too; then the point is stationary to machine precision, and a
 /// short sleep keeps the loop from spinning hot while it stays responsive
 /// to the observer (cancellation, publishing). Returns `true` to stop.
-fn endless_restart(observer: &mut dyn Observer, iteration: usize, pos: &[f64], energy: f64, grad: &[f64], stalled_before: bool) -> bool {
+fn endless_restart(
+    observer: &mut dyn Observer,
+    iteration: usize,
+    pos: &[f64],
+    energy: f64,
+    grad: &[f64],
+    stalled_before: bool,
+) -> bool {
     if stalled_before {
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
@@ -155,16 +208,16 @@ fn endless_restart(observer: &mut dyn Observer, iteration: usize, pos: &[f64], e
 struct PackedSym {
     dim: usize,
     a: Vec<f64>,
+    implicit_identity: bool,
 }
 
 impl PackedSym {
     fn identity(dim: usize) -> Self {
-        let mut h = PackedSym { dim, a: vec![0.0; dim * (dim + 1) / 2] };
-        for i in 0..dim {
-            let o = h.row_start(i);
-            h.a[o] = 1.0;
+        PackedSym {
+            dim,
+            a: Vec::new(),
+            implicit_identity: true,
         }
-        h
     }
     /// Offset of `H[i][i]`.
     #[inline(always)]
@@ -172,10 +225,21 @@ impl PackedSym {
         i * self.dim - i * i.saturating_sub(1) / 2
     }
     fn reset_identity(&mut self) {
-        self.a.fill(0.0);
-        for i in 0..self.dim {
-            let o = self.row_start(i);
-            self.a[o] = 1.0;
+        self.implicit_identity = true;
+    }
+
+    fn materialize(&mut self) {
+        if self.implicit_identity {
+            if self.a.is_empty() {
+                self.a = vec![0.0; self.dim * (self.dim + 1) / 2];
+            } else {
+                self.a.fill(0.0);
+            }
+            for i in 0..self.dim {
+                let o = self.row_start(i);
+                self.a[o] = 1.0;
+            }
+            self.implicit_identity = false;
         }
     }
 }
@@ -264,12 +328,21 @@ mod avx {
         }
         #[inline(always)]
         fn fma(self, b: Self, c: Self) -> Self {
-            F4(unsafe { if FMA { _mm256_fmadd_pd(self.0, b.0, c.0) } else { _mm256_add_pd(_mm256_mul_pd(self.0, b.0), c.0) } })
+            F4(unsafe {
+                if FMA {
+                    _mm256_fmadd_pd(self.0, b.0, c.0)
+                } else {
+                    _mm256_add_pd(_mm256_mul_pd(self.0, b.0), c.0)
+                }
+            })
         }
         #[inline(always)]
         fn hsum(self) -> f64 {
             unsafe {
-                let s = _mm_add_pd(_mm256_castpd256_pd128(self.0), _mm256_extractf128_pd::<1>(self.0));
+                let s = _mm_add_pd(
+                    _mm256_castpd256_pd128(self.0),
+                    _mm256_extractf128_pd::<1>(self.0),
+                );
                 _mm_cvtsd_f64(_mm_add_sd(s, _mm_unpackhi_pd(s, s)))
             }
         }
@@ -285,22 +358,55 @@ mod avx {
 /// Mathematically identical to RDKit `BFGSOpt.h`; the summation order
 /// differs (lane-parallel partial sums, FMA where the CPU has it), so
 /// results agree to rounding, not bit for bit.
-fn fused_pass(h: &mut PackedSym, upd: Option<&Update<'_>>, a: &[f64], b: &[f64], oa: &mut [f64], ob: &mut [f64]) {
+fn fused_pass(
+    h: &mut PackedSym,
+    upd: Option<&Update<'_>>,
+    a: &[f64],
+    b: &[f64],
+    oa: &mut [f64],
+    ob: &mut [f64],
+) {
     let dim = h.dim;
-    assert!(a.len() == dim && b.len() == dim && oa.len() == dim && ob.len() == dim && h.a.len() == dim * (dim + 1) / 2);
+    assert!(a.len() == dim && b.len() == dim && oa.len() == dim && ob.len() == dim);
     if let Some(u) = upd {
         assert!(u.xi.len() == dim && u.hd.len() == dim && u.w.len() == dim);
     }
+    // The first pass and a pass after a restart often only multiply by
+    // identity. Keep the normal traversal for nonfinite input (0 × Inf, etc.).
+    if h.implicit_identity && upd.is_none() && a.iter().chain(b).all(|x| x.is_finite()) {
+        for (out, &x) in oa.iter_mut().zip(a) {
+            *out = x + 0.0;
+        }
+        for (out, &x) in ob.iter_mut().zip(b) {
+            *out = x + 0.0;
+        }
+        return;
+    }
+    h.materialize();
     oa.fill(0.0);
     ob.fill(0.0);
     #[cfg(target_arch = "x86_64")]
     {
         #[target_feature(enable = "avx,fma")]
-        unsafe fn fma(h: &mut PackedSym, upd: Option<&Update<'_>>, a: &[f64], b: &[f64], oa: &mut [f64], ob: &mut [f64]) {
+        unsafe fn fma(
+            h: &mut PackedSym,
+            upd: Option<&Update<'_>>,
+            a: &[f64],
+            b: &[f64],
+            oa: &mut [f64],
+            ob: &mut [f64],
+        ) {
             fused_pass_lanes::<avx::F4<true>>(h, upd, a, b, oa, ob)
         }
         #[target_feature(enable = "avx")]
-        unsafe fn no_fma(h: &mut PackedSym, upd: Option<&Update<'_>>, a: &[f64], b: &[f64], oa: &mut [f64], ob: &mut [f64]) {
+        unsafe fn no_fma(
+            h: &mut PackedSym,
+            upd: Option<&Update<'_>>,
+            a: &[f64],
+            b: &[f64],
+            oa: &mut [f64],
+            ob: &mut [f64],
+        ) {
             fused_pass_lanes::<avx::F4<false>>(h, upd, a, b, oa, ob)
         }
         // SAFETY: the CPU supports the enabled features (checked here).
@@ -319,9 +425,21 @@ fn fused_pass(h: &mut PackedSym, upd: Option<&Update<'_>>, a: &[f64], b: &[f64],
 /// terms `H[i][j]·a[i]` to `oa[j]`, `j > i` (likewise for `b`); pairing
 /// the rows halves the loads and stores of `oa` / `ob`.
 #[inline(always)]
-fn fused_pass_lanes<V: Fma4>(h: &mut PackedSym, upd: Option<&Update<'_>>, a: &[f64], b: &[f64], oa: &mut [f64], ob: &mut [f64]) {
+fn fused_pass_lanes<V: Fma4>(
+    h: &mut PackedSym,
+    upd: Option<&Update<'_>>,
+    a: &[f64],
+    b: &[f64],
+    oa: &mut [f64],
+    ob: &mut [f64],
+) {
     let dim = h.dim;
-    let none = Update { xi: a, hd: a, w: a, fac: 0.0 };
+    let none = Update {
+        xi: a,
+        hd: a,
+        w: a,
+        fac: 0.0,
+    };
     let mut rest = &mut h.a[..];
     let mut i = 0;
     while i + 1 < dim {
@@ -349,7 +467,16 @@ fn fused_pass_lanes<V: Fma4>(h: &mut PackedSym, upd: Option<&Update<'_>>, a: &[f
 /// `r1` = `H[i+1][i+1..dim]`); the update is applied only if `UPD`.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn fused_rows<V: Fma4, const UPD: bool>(r0: &mut [f64], r1: &mut [f64], u: &Update<'_>, a: &[f64], b: &[f64], oa: &mut [f64], ob: &mut [f64], i: usize) {
+fn fused_rows<V: Fma4, const UPD: bool>(
+    r0: &mut [f64],
+    r1: &mut [f64],
+    u: &Update<'_>,
+    a: &[f64],
+    b: &[f64],
+    oa: &mut [f64],
+    ob: &mut [f64],
+    i: usize,
+) {
     let k = i + 1;
     // row factors of the update
     let (p0, q0) = (u.xi[i], u.fac * u.hd[i]);
@@ -361,7 +488,9 @@ fn fused_rows<V: Fma4, const UPD: bool>(r0: &mut [f64], r1: &mut [f64], u: &Upda
     };
     let (ai, bi, ak, bk) = (a[i], b[i], a[k], b[k]);
     // the 2×2 diagonal block
-    let ([h00, h01, r0 @ ..], [h11, r1 @ ..]) = (r0, r1) else { unreachable!("rows i, i+1 of a packed matrix") };
+    let ([h00, h01, r0 @ ..], [h11, r1 @ ..]) = (r0, r1) else {
+        unreachable!("rows i, i+1 of a packed matrix")
+    };
     elem(h00, (p0, q0), i);
     elem(h01, (p0, q0), k);
     elem(h11, (p1, q1), k);
@@ -379,9 +508,21 @@ fn fused_rows<V: Fma4, const UPD: bool>(r0: &mut [f64], r1: &mut [f64], u: &Upda
         let zero = V::splat(0.0);
         let (mut va0, mut vb0, mut va1, mut vb1) = (zero, zero, zero, zero);
         let rows = h0c.iter_mut().zip(h1c.iter_mut());
-        let outs = oa[j0..].as_chunks_mut::<4>().0.iter_mut().zip(ob[j0..].as_chunks_mut::<4>().0);
-        let ins = a[j0..].as_chunks::<4>().0.iter().zip(b[j0..].as_chunks::<4>().0);
-        let ucols = u.w[j0..].as_chunks::<4>().0.iter().zip(u.xi[j0..].as_chunks::<4>().0);
+        let outs = oa[j0..]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(ob[j0..].as_chunks_mut::<4>().0);
+        let ins = a[j0..]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(b[j0..].as_chunks::<4>().0);
+        let ucols = u.w[j0..]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(u.xi[j0..].as_chunks::<4>().0);
         for ((((h0, h1), (oac, obc)), (ac, bc)), (wc, xc)) in rows.zip(outs).zip(ins).zip(ucols) {
             let (mut e0, mut e1) = (V::ld(h0), V::ld(h1));
             if UPD {
@@ -429,7 +570,10 @@ struct BfgsWork {
 
 impl BfgsWork {
     fn new(dim: usize, n: usize) -> Self {
-        BfgsWork { dim, buf: vec![0.0; n * dim] }
+        BfgsWork {
+            dim,
+            buf: vec![0.0; n * dim],
+        }
     }
     fn split<const N: usize>(&mut self) -> [&mut [f64]; N] {
         assert_eq!(self.buf.len(), N * self.dim);
@@ -448,6 +592,13 @@ impl BfgsWork {
 /// ([`fused_pass`]); the new direction `-H'·grad` is formed from `H·grad`
 /// and the rank-2 update terms. Results agree with RDKit to rounding.
 ///
+/// `(point dimension, cap)` for [`linear_search`] from the force field's hint.
+fn point_step_limit(ff: &dyn ForceField) -> Option<(usize, f64)> {
+    ff.max_point_step()
+        .filter(|c| c.is_finite() && *c > 0.0)
+        .map(|c| (ff.dimension().max(1), c))
+}
+
 /// With `opts.force_tol <= 0` it runs in endless mode (see
 /// [`MinimizeOptions::force_tol`]): no convergence test, no iteration
 /// limit, and a stalled line search resets the inverse Hessian to identity
@@ -473,7 +624,17 @@ pub(crate) fn minimize_bfgs_impl(
     let dim = pos.len();
     let scaling = opts.rdkit_grad_scaling;
     let mut work = BfgsWork::new(dim, 9);
-    let [grad, mut dgrad, mut hess_dgrad, mut xi, new_pos, hess_grad, mut up_xi, mut up_hd, mut up_w] = work.split::<9>();
+    let [
+        grad,
+        mut dgrad,
+        mut hess_dgrad,
+        mut xi,
+        mut new_pos,
+        hess_grad,
+        mut up_xi,
+        mut up_hd,
+        mut up_w,
+    ] = work.split::<9>();
     let mut inv_hessian = PackedSym::identity(dim);
     // `fac` of the update pending in `up_*`
     let mut pending: Option<f64> = None;
@@ -486,11 +647,30 @@ pub(crate) fn minimize_bfgs_impl(
         sum += pos[i] * pos[i];
     }
     let max_step = MAXSTEP * sum.sqrt().max(dim as f64);
+    let point_step = point_step_limit(ff);
     let mut func_val = fp;
     let max_iters = if endless { usize::MAX } else { opts.max_iters };
     let mut stalled = false;
+    let adaptive = opts.algorithm == Algorithm::AdaptiveBfgs;
+    let mut initial_lambda = 1.0;
     for iter in 1..=max_iters {
-        let (status, fv) = linear_search(ff, pos, fp, grad, xi, new_pos, max_step);
+        let (status, fv, lambda) = linear_search(
+            ff,
+            pos,
+            fp,
+            grad,
+            xi,
+            new_pos,
+            max_step,
+            point_step,
+            initial_lambda,
+        );
+        // Allow the next direction to take a larger step, up to the full step.
+        initial_lambda = if adaptive && status == 0 {
+            (1.5 * lambda).clamp(1e-3, 1.0)
+        } else {
+            1.0
+        };
         func_val = fv;
         if status < 0 {
             if endless {
@@ -501,13 +681,23 @@ pub(crate) fn minimize_bfgs_impl(
                     *x = -g;
                 }
                 if endless_restart(observer, iter, pos, fp, grad, stalled) {
-                    return MinimizeResult { status: MinimizeStatus::Cancelled, energy: fp, iterations: iter, grad_rms: 0.0 };
+                    return MinimizeResult {
+                        status: MinimizeStatus::Cancelled,
+                        energy: fp,
+                        iterations: iter,
+                        grad_rms: 0.0,
+                    };
                 }
                 stalled = true;
                 continue;
             }
             // bad direction: reset to steepest descent once, otherwise stop
-            return MinimizeResult { status: MinimizeStatus::Converged, energy: fp, iterations: iter, grad_rms: 0.0 };
+            return MinimizeResult {
+                status: MinimizeStatus::Converged,
+                energy: fp,
+                iterations: iter,
+                grad_rms: 0.0,
+            };
         }
         fp = func_val;
         let mut test: f64 = 0.0;
@@ -524,6 +714,7 @@ pub(crate) fn minimize_bfgs_impl(
         if test < TOLX {
             if endless {
                 // no measurable step: restart from steepest descent
+                initial_lambda = 1.0;
                 calc_grad(ff, pos, grad, scaling);
                 inv_hessian.reset_identity();
                 pending = None;
@@ -531,13 +722,23 @@ pub(crate) fn minimize_bfgs_impl(
                     *x = -g;
                 }
                 if endless_restart(observer, iter, pos, fp, grad, stalled) {
-                    return MinimizeResult { status: MinimizeStatus::Cancelled, energy: fp, iterations: iter, grad_rms: 0.0 };
+                    return MinimizeResult {
+                        status: MinimizeStatus::Cancelled,
+                        energy: fp,
+                        iterations: iter,
+                        grad_rms: 0.0,
+                    };
                 }
                 stalled = true;
                 continue;
             }
             notify(observer, iter, pos, fp, grad);
-            return MinimizeResult { status: MinimizeStatus::Converged, energy: fp, iterations: iter, grad_rms: 0.0 };
+            return MinimizeResult {
+                status: MinimizeStatus::Converged,
+                energy: fp,
+                iterations: iter,
+                grad_rms: 0.0,
+            };
         }
         stalled = false;
         let grad_scale = calc_grad(ff, pos, grad, scaling);
@@ -546,14 +747,39 @@ pub(crate) fn minimize_bfgs_impl(
             *d = g - *d;
         }
         if notify(observer, iter, pos, fp, grad) {
-            return MinimizeResult { status: MinimizeStatus::Cancelled, energy: fp, iterations: iter, grad_rms: 0.0 };
+            return MinimizeResult {
+                status: MinimizeStatus::Cancelled,
+                energy: fp,
+                iterations: iter,
+                grad_rms: 0.0,
+            };
         }
         if converged {
-            return MinimizeResult { status: MinimizeStatus::Converged, energy: fp, iterations: iter, grad_rms: 0.0 };
+            return MinimizeResult {
+                status: MinimizeStatus::Converged,
+                energy: fp,
+                iterations: iter,
+                grad_rms: 0.0,
+            };
+        }
+        if iter == max_iters {
+            break;
         }
         // apply the previous update; `H·dgrad` and `H·grad` in the same sweep
-        let upd = pending.map(|fac| Update { xi: up_xi, hd: up_hd, w: up_w, fac });
-        fused_pass(&mut inv_hessian, upd.as_ref(), dgrad, grad, hess_dgrad, hess_grad);
+        let upd = pending.map(|fac| Update {
+            xi: up_xi,
+            hd: up_hd,
+            w: up_w,
+            fac,
+        });
+        fused_pass(
+            &mut inv_hessian,
+            upd.as_ref(),
+            dgrad,
+            grad,
+            hess_dgrad,
+            hess_grad,
+        );
         let (mut fac, mut fae, mut sum_dgrad, mut sum_xi) = (0.0, 0.0, 0.0, 0.0);
         for i in 0..dim {
             fac += dgrad[i] * xi[i];
@@ -587,9 +813,14 @@ pub(crate) fn minimize_bfgs_impl(
             }
             pending = None;
         }
-        xi.copy_from_slice(new_pos);
+        std::mem::swap(&mut xi, &mut new_pos);
     }
-    MinimizeResult { status: MinimizeStatus::MaxIterations, energy: func_val, iterations: opts.max_iters, grad_rms: 0.0 }
+    MinimizeResult {
+        status: MinimizeStatus::MaxIterations,
+        energy: func_val,
+        iterations: opts.max_iters,
+        grad_rms: 0.0,
+    }
 }
 
 /// Ring buffer of the last `m` L-BFGS correction pairs, preallocated.
@@ -606,7 +837,15 @@ struct LbfgsHistory {
 
 impl LbfgsHistory {
     fn new(dim: usize, m: usize) -> Self {
-        LbfgsHistory { dim, m, s: vec![0.0; m * dim], y: vec![0.0; m * dim], rho: vec![0.0; m], head: 0, len: 0 }
+        LbfgsHistory {
+            dim,
+            m,
+            s: vec![0.0; m * dim],
+            y: vec![0.0; m * dim],
+            rho: vec![0.0; m],
+            head: 0,
+            len: 0,
+        }
     }
     fn clear(&mut self) {
         self.head = 0;
@@ -663,11 +902,17 @@ pub(crate) fn minimize_lbfgs_impl(
     observer: &mut dyn Observer,
 ) -> MinimizeResult {
     let dim = pos.len();
-    let m = m.max(1);
+    // A finite run can retain at most one correction per continuing iteration.
+    let m = if endless {
+        m.max(1)
+    } else {
+        m.max(1).min(opts.max_iters.saturating_sub(1))
+    };
     let scaling = opts.rdkit_grad_scaling;
-    let mut work = BfgsWork::new(dim, 6);
-    let [grad, new_pos, xi, s, y, q] = work.split::<6>();
+    let mut work = BfgsWork::new(dim, 5);
+    let [grad, new_pos, xi, s, y] = work.split::<5>();
     let mut hist = LbfgsHistory::new(dim, m);
+    let mut gamma = 1.0;
 
     let mut fp = ff.energy(pos);
     calc_grad(ff, pos, grad, scaling);
@@ -676,11 +921,13 @@ pub(crate) fn minimize_lbfgs_impl(
     }
     let sum: f64 = pos.iter().map(|p| p * p).sum();
     let max_step = MAXSTEP * sum.sqrt().max(dim as f64);
+    let point_step = point_step_limit(ff);
     let mut alpha = vec![0.0; m];
     let max_iters = if endless { usize::MAX } else { opts.max_iters };
     let mut stalled = false;
     for iter in 1..=max_iters {
-        let (status, fv) = linear_search(ff, pos, fp, grad, xi, new_pos, max_step);
+        let (status, fv, _) =
+            linear_search(ff, pos, fp, grad, xi, new_pos, max_step, point_step, 1.0);
         if status < 0 {
             if endless {
                 // bad direction: restart from steepest descent
@@ -689,13 +936,23 @@ pub(crate) fn minimize_lbfgs_impl(
                     *x = -g;
                 }
                 if endless_restart(observer, iter, pos, fp, grad, stalled) {
-                    return MinimizeResult { status: MinimizeStatus::Cancelled, energy: fp, iterations: iter, grad_rms: 0.0 };
+                    return MinimizeResult {
+                        status: MinimizeStatus::Cancelled,
+                        energy: fp,
+                        iterations: iter,
+                        grad_rms: 0.0,
+                    };
                 }
                 stalled = true;
                 continue;
             }
             if hist.len == 0 {
-                return MinimizeResult { status: MinimizeStatus::Converged, energy: fp, iterations: iter, grad_rms: 0.0 };
+                return MinimizeResult {
+                    status: MinimizeStatus::Converged,
+                    energy: fp,
+                    iterations: iter,
+                    grad_rms: 0.0,
+                };
             }
             // reset memory, retry steepest descent next iteration
             hist.clear();
@@ -721,69 +978,123 @@ pub(crate) fn minimize_lbfgs_impl(
                     *x = -g;
                 }
                 if endless_restart(observer, iter, pos, fp, grad, stalled) {
-                    return MinimizeResult { status: MinimizeStatus::Cancelled, energy: fp, iterations: iter, grad_rms: 0.0 };
+                    return MinimizeResult {
+                        status: MinimizeStatus::Cancelled,
+                        energy: fp,
+                        iterations: iter,
+                        grad_rms: 0.0,
+                    };
                 }
                 stalled = true;
                 continue;
             }
             notify(observer, iter, pos, fp, grad);
-            return MinimizeResult { status: MinimizeStatus::Converged, energy: fp, iterations: iter, grad_rms: 0.0 };
+            return MinimizeResult {
+                status: MinimizeStatus::Converged,
+                energy: fp,
+                iterations: iter,
+                grad_rms: 0.0,
+            };
         }
         stalled = false;
         y.copy_from_slice(grad); // old gradient
         let grad_scale = calc_grad(ff, pos, grad, scaling);
         let converged = !endless && grad_converged(grad, pos, fp, grad_scale, opts.force_tol);
         if notify(observer, iter, pos, fp, grad) {
-            return MinimizeResult { status: MinimizeStatus::Cancelled, energy: fp, iterations: iter, grad_rms: 0.0 };
+            return MinimizeResult {
+                status: MinimizeStatus::Cancelled,
+                energy: fp,
+                iterations: iter,
+                grad_rms: 0.0,
+            };
         }
         if converged {
-            return MinimizeResult { status: MinimizeStatus::Converged, energy: fp, iterations: iter, grad_rms: 0.0 };
+            return MinimizeResult {
+                status: MinimizeStatus::Converged,
+                energy: fp,
+                iterations: iter,
+                grad_rms: 0.0,
+            };
         }
-        for (yi, g) in y.iter_mut().zip(grad.iter()) {
+        if iter == max_iters {
+            break;
+        }
+        let (mut sy, mut yy) = (0.0, 0.0);
+        for ((yi, &g), &si) in y.iter_mut().zip(grad.iter()).zip(s.iter()) {
             *yi = g - *yi;
+            sy += si * *yi;
+            yy += *yi * *yi;
         }
-        let sy = dot(s, y);
         if sy > 1e-12 {
             let slot = hist.push_slot();
             hist.s[slot * dim..(slot + 1) * dim].copy_from_slice(s);
             hist.y[slot * dim..(slot + 1) * dim].copy_from_slice(y);
-            hist.rho[slot] = 1.0 / sy;
+            let rho = 1.0 / sy;
+            hist.rho[slot] = rho;
+            gamma = 1.0 / (rho * yy);
         }
         // two-loop recursion
-        q.copy_from_slice(grad);
+        xi.copy_from_slice(grad);
         let k = hist.len;
         for idx in (0..k).rev() {
             let sl = hist.slot(idx);
-            let a = hist.rho[sl] * dot(hist.s(sl), q);
+            let a = hist.rho[sl] * dot(hist.s(sl), xi);
             alpha[idx] = a;
-            for (qi, yi) in q.iter_mut().zip(hist.y(sl)) {
-                *qi -= a * yi;
+            for (x, yi) in xi.iter_mut().zip(hist.y(sl)) {
+                *x -= a * yi;
             }
         }
         if k > 0 {
-            let sl = hist.slot(k - 1);
-            let yy: f64 = hist.y(sl).iter().map(|v| v * v).sum();
-            let gamma = 1.0 / (hist.rho[sl] * yy);
-            q.iter_mut().for_each(|v| *v *= gamma);
+            xi.iter_mut().for_each(|x| *x *= gamma);
         }
         for idx in 0..k {
             let sl = hist.slot(idx);
-            let b = hist.rho[sl] * dot(hist.y(sl), q);
-            for (qi, si) in q.iter_mut().zip(hist.s(sl)) {
-                *qi += (alpha[idx] - b) * si;
+            let b = hist.rho[sl] * dot(hist.y(sl), xi);
+            for (x, si) in xi.iter_mut().zip(hist.s(sl)) {
+                *x += (alpha[idx] - b) * si;
             }
         }
-        for (x, v) in xi.iter_mut().zip(q.iter()) {
-            *x = -v;
-        }
+        xi.iter_mut().for_each(|x| *x = -*x);
     }
-    MinimizeResult { status: MinimizeStatus::MaxIterations, energy: fp, iterations: opts.max_iters, grad_rms: 0.0 }
+    MinimizeResult {
+        status: MinimizeStatus::MaxIterations,
+        energy: fp,
+        iterations: opts.max_iters,
+        grad_rms: 0.0,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::*;
+    use super::{PackedSym, Update, fused_pass, linear_search};
     use crate::ff::{Contrib, ContribForceField};
+
+    #[test]
+    fn inverse_hessian_materializes_on_update() {
+        let mut h = PackedSym::identity(3);
+        let a = [1.0, 2.0, 3.0];
+        let b = [4.0, 5.0, 6.0];
+        let (mut oa, mut ob) = ([0.0; 3], [0.0; 3]);
+        fused_pass(&mut h, None, &a, &b, &mut oa, &mut ob);
+        assert!(h.a.is_empty());
+        assert_eq!((oa, ob), (a, b));
+
+        let update = Update {
+            xi: &[1.0, 0.0, 0.0],
+            hd: &[0.0; 3],
+            w: &[1.0, 0.0, 0.0],
+            fac: 1.0,
+        };
+        fused_pass(&mut h, Some(&update), &a, &b, &mut oa, &mut ob);
+        assert_eq!((oa, ob), ([2.0, 2.0, 3.0], [8.0, 5.0, 6.0]));
+
+        h.reset_identity();
+        fused_pass(&mut h, None, &a, &b, &mut oa, &mut ob);
+        assert_eq!((oa, ob), (a, b));
+        fused_pass(&mut h, Some(&update), &a, &b, &mut oa, &mut ob);
+        assert_eq!((oa, ob), ([2.0, 2.0, 3.0], [8.0, 5.0, 6.0]));
+    }
 
     struct Rosen;
     impl Contrib for Rosen {
@@ -798,15 +1109,69 @@ mod tests {
     }
 
     #[test]
+    fn line_search_interpolates_from_a_nonunit_step() {
+        let mut ff = ContribForceField::new(1, 3);
+        ff.add_contrib(Box::new(Rosen));
+        let pos = [1.0, 1.0, 1.0];
+        let mut dir = [0.0, 0.0, -4.0];
+        let mut next = [0.0; 3];
+        let (status, energy, lambda) = linear_search(
+            &ff,
+            &pos,
+            1.0,
+            &[0.0, 0.0, 2.0],
+            &mut dir,
+            &mut next,
+            10.0,
+            None,
+            0.75,
+        );
+        assert_eq!((status, energy, lambda), (0, 0.0, 0.25));
+        assert_eq!(next, [1.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn lbfgs_history_is_bounded_by_iteration_limit() {
+        let mut ff = ContribForceField::new(1, 3);
+        ff.add_contrib(Box::new(Rosen));
+        let mut small = [-1.2, 1.0, 0.5];
+        let mut large = small;
+        let mut opts = MinimizeOptions {
+            max_iters: 2,
+            algorithm: Algorithm::Lbfgs(1),
+            ..Default::default()
+        };
+        let a = minimize(&ff, &mut small, &opts, &mut NoObserver);
+        opts.algorithm = Algorithm::Lbfgs(usize::MAX);
+        let b = minimize(&ff, &mut large, &opts, &mut NoObserver);
+        assert_eq!(a.iterations, 2);
+        assert_eq!(a.status, b.status);
+        assert_eq!(a.iterations, b.iterations);
+        assert_eq!(a.energy, b.energy);
+        assert_eq!(small, large);
+    }
+
+    #[test]
     fn rosenbrock() {
-        for alg in [Algorithm::Bfgs, Algorithm::Lbfgs(5)] {
+        for alg in [
+            Algorithm::Bfgs,
+            Algorithm::AdaptiveBfgs,
+            Algorithm::Lbfgs(5),
+        ] {
             let mut ff = ContribForceField::new(1, 3);
             ff.add_contrib(Box::new(Rosen));
             let mut p = vec![-1.2, 1.0, 0.5];
-            let opts = MinimizeOptions { max_iters: 2000, force_tol: 1e-8, algorithm: alg, ..Default::default() };
+            let opts = MinimizeOptions {
+                max_iters: 2000,
+                force_tol: 1e-8,
+                algorithm: alg,
+                ..Default::default()
+            };
             let r = minimize(&ff, &mut p, &opts, &mut NoObserver);
-            assert!((p[0] - 1.0).abs() < 1e-3 && (p[1] - 1.0).abs() < 1e-3, "{alg:?} {p:?} {r:?}");
+            assert!(
+                (p[0] - 1.0).abs() < 1e-3 && (p[1] - 1.0).abs() < 1e-3,
+                "{alg:?} {p:?} {r:?}"
+            );
         }
     }
 }
-

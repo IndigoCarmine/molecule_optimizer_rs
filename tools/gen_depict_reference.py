@@ -3,13 +3,6 @@
 
 Usage:
     py tools/gen_depict_reference.py
-    python tools/gen_depict_reference.py linux     (on Linux, afterwards)
-
-RDKit breaks ties between equally good depictions by rounding errors, so some
-depictions depend on the platform (C math library) RDKit runs on. The first
-form was run on another platform than Linux; the second one keeps its files and
-writes the depictions that differ on Linux to
-    tests/data/depict/reference_linux.json
 
 Writes
     tests/data/depict/molecules_h.sdf      test molecules with explicit H and
@@ -34,7 +27,6 @@ not preferred).
 """
 import json
 import os
-import sys
 
 from rdkit import Chem
 from rdkit.Chem import rdDepictor, rdDistGeom
@@ -167,42 +159,6 @@ def variants(mol):
     return out
 
 
-def sources():
-    return {
-        "h": os.path.join(OUT, "molecules_h.sdf"),
-        "noh": os.path.join(OUT, "molecules_noh.sdf"),
-        "set": os.path.join(ROOT, "benches", "data", "set", "initial.sdf"),
-    }
-
-
-def depictions():
-    return {
-        key: {m.GetProp("_Name"): variants(m) for m in Chem.SDMolSupplier(path, removeHs=False) if m is not None}
-        for key, path in sources().items()
-    }
-
-
-def differs(a, b):
-    if isinstance(a, dict):
-        a, b = a["coords"], b["coords"]
-    return any(abs(x - y) > 1e-7 for p, q in zip(a, b) for x, y in zip(p, q))
-
-
-def linux():
-    rdDepictor.SetPreferCoordGen(False)
-    with open(os.path.join(OUT, "reference.json")) as fh:
-        ref = json.load(fh)
-    out = {}
-    for key, mols in depictions().items():
-        for name, vs in mols.items():
-            d = {v: c for v, c in vs.items() if differs(c, ref[key][name][v])}
-            if d:
-                out.setdefault(key, {})[name] = d
-    with open(os.path.join(OUT, "reference_linux.json"), "w") as fh:
-        json.dump(out, fh, separators=(",", ":"))
-    print({k: sum(len(v) for v in d.values()) for k, d in out.items()})
-
-
 def main():
     rdDepictor.SetPreferCoordGen(False)
     os.makedirs(OUT, exist_ok=True)
@@ -221,11 +177,22 @@ def main():
     wh.close()
     wn.close()
 
-    ref = depictions()
+    ref = {}
+    sources = {
+        "h": h_path,
+        "noh": noh_path,
+        "set": os.path.join(ROOT, "benches", "data", "set", "initial.sdf"),
+    }
+    for key, path in sources.items():
+        ref[key] = {}
+        for mol in Chem.SDMolSupplier(path, removeHs=False):
+            if mol is None:
+                continue
+            ref[key][mol.GetProp("_Name")] = variants(mol)
     with open(os.path.join(OUT, "reference.json"), "w") as fh:
         json.dump(ref, fh, separators=(",", ":"))
     print({k: len(v) for k, v in ref.items()})
 
 
 if __name__ == "__main__":
-    linux() if sys.argv[1:] == ["linux"] else main()
+    main()

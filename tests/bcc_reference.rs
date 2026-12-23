@@ -10,7 +10,10 @@ fn floats(s: &str) -> Vec<f64> {
 
 fn max_diff(a: &[f64], b: &[f64]) -> f64 {
     assert_eq!(a.len(), b.len());
-    a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max)
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0, f64::max)
 }
 
 /// am1bcc does not average the corrections over equivalent atoms, so atoms
@@ -27,7 +30,10 @@ fn averaged(m: &Molecule, q: &[f64]) -> Vec<f64> {
             .collect();
     }
     let mean = |i: usize| {
-        let v: Vec<f64> = (0..q.len()).filter(|&j| c[j] == c[i]).map(|j| q[j]).collect();
+        let v: Vec<f64> = (0..q.len())
+            .filter(|&j| c[j] == c[i])
+            .map(|j| q[j])
+            .collect();
         v.iter().sum::<f64>() / v.len() as f64
     };
     (0..q.len()).map(mean).collect()
@@ -95,7 +101,10 @@ fn corrections_of_benchmark_set() {
     let refs = std::fs::read_to_string("tests/data/mopac/bcc_set.tsv").unwrap();
     assert_eq!(mols.len(), refs.lines().count());
     for (m, r) in mols.iter().zip(refs.lines()) {
-        let d = max_diff(&bond_charge_corrections(m).unwrap(), &averaged(m, &floats(r)));
+        let d = max_diff(
+            &bond_charge_corrections(m).unwrap(),
+            &averaged(m, &floats(r)),
+        );
         // see DIFFERENT: an O is the first atom
         assert_eq!(d < 3e-4, m.name != "nitrobenzene", "{}: {d}", m.name);
     }
@@ -115,7 +124,11 @@ fn charges() {
             // sqm prints its charges with three decimals; it finds another
             // conformer of dimethyl phosphate (at its geometry the charges
             // agree)
-            let max = if m.name == "COP(=O)([O-])OC" { 0.01 } else { 1.5e-3 };
+            let max = if m.name == "COP(=O)([O-])OC" {
+                0.01
+            } else {
+                1.5e-3
+            };
             (d > max).then(|| format!("{} {d:.4}", m.name))
         })
         .collect();

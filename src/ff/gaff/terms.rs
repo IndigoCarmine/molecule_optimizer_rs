@@ -109,7 +109,11 @@ impl Contrib for FourierTorsionContrib {
     }
     fn grad(&self, pos: &[f64], grad: &mut [f64]) {
         let t = Torsion::at(pos, self.idx);
-        t.add_grad(grad, self.idx, self.force_constant * self.cos_phase * self.cos_n(t.cos_phi).1);
+        t.add_grad(
+            grad,
+            self.idx,
+            self.force_constant * self.cos_phase * self.cos_n(t.cos_phi).1,
+        );
     }
     fn energy_grad(&self, pos: &[f64], grad: &mut [f64]) -> f64 {
         let t = Torsion::at(pos, self.idx);

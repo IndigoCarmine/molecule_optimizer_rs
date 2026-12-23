@@ -75,7 +75,11 @@ pub enum Electrostatics {
     /// Reaction-field cutoff (`eps_rf = f64::INFINITY` = conducting boundary).
     ReactionField { eps_rf: f64 },
     /// Smooth particle-mesh Ewald (periodic systems only).
-    Pme { ewald_rtol: f64, grid_spacing: f64, order: usize },
+    Pme {
+        ewald_rtol: f64,
+        grid_spacing: f64,
+        order: usize,
+    },
 }
 
 /// Options of the approximate mode.
@@ -96,7 +100,9 @@ impl Default for ApproxOptions {
             cutoff: 10.0,
             buffer: 1.0,
             vdw_modifier: VdwModifier::PotentialShift,
-            electrostatics: Electrostatics::ReactionField { eps_rf: f64::INFINITY },
+            electrostatics: Electrostatics::ReactionField {
+                eps_rf: f64::INFINITY,
+            },
         }
     }
 }
@@ -247,7 +253,10 @@ impl std::fmt::Debug for FastForceField {
             .field("n", &self.n)
             .field("bonded_terms", &self.bonded.num_terms())
             .field("bonded_chunks", &self.bonded.chunks.len())
-            .field("nonbonded", &self.nb.backend().map(|b| b.name().to_string()))
+            .field(
+                "nonbonded",
+                &self.nb.backend().map(|b| b.name().to_string()),
+            )
             .field("opaque", &self.opaque.len())
             .field("fixed", &self.fixed)
             .finish()
@@ -321,30 +330,41 @@ impl FastForceField {
     /// [`ContribForceField`]'s serial evaluation, whose summation and scatter
     /// order it reproduces); with a parallel plan the bonded tables are
     /// evaluated first in fixed chunks.
-    fn eval<const G: bool>(&self, pos: &[f64], grad: &mut [f64]) -> f64 {
+    fn eval<const G: bool, const E: bool>(&self, pos: &[f64], grad: &mut [f64]) -> f64 {
         if let Nb::Exact(e) = &self.nb {
             if e.is_parallel() {
                 // overlap the other terms with the parallel pair chunks
                 let mut nb_acc = 0.0;
-                let (_, rest) = e.eval_overlapped::<G, f64>(pos, grad, &mut nb_acc, |g| self.eval_segments::<G>(pos, g, false));
+                let rest = e.accumulate::<G, E, f64>(pos, grad, &mut nb_acc, |g| {
+                    self.eval_segments::<G, E>(pos, g, false)
+                });
                 return rest + nb_acc;
             }
         }
-        self.eval_segments::<G>(pos, grad, true)
+        self.eval_segments::<G, E>(pos, grad, true)
     }
 
     /// Evaluates the segments in order (the nonbonded one only if
     /// `with_nb`).
-    fn eval_segments<const G: bool>(&self, pos: &[f64], grad: &mut [f64], with_nb: bool) -> f64 {
+    fn eval_segments<const G: bool, const E: bool>(
+        &self,
+        pos: &[f64],
+        grad: &mut [f64],
+        with_nb: bool,
+    ) -> f64 {
         let b = &*self.bonded;
         let simd = self.simd;
         let parallel = !b.chunks.is_empty();
-        let mut acc = if parallel { self.bonded_parallel::<G>(pos, grad) } else { 0.0 };
+        let mut acc = if parallel {
+            self.bonded_parallel::<G, E>(pos, grad)
+        } else {
+            0.0
+        };
         for seg in &self.segments {
             match *seg {
                 Segment::Table(k) => {
                     if !parallel {
-                        b.eval_table::<G>(k, pos, grad, simd, &mut acc);
+                        b.eval_table_with::<G, E>(k, pos, grad, simd, &mut acc);
                     }
                 }
                 Segment::Constraints => self.constraints.eval::<G>(pos, grad, &mut acc),
@@ -352,23 +372,44 @@ impl FastForceField {
                     if let Some(src) = &self.opaque_src {
                         let c = &src.contribs()[i];
                         let r = 0..c.num_terms();
-                        if G { c.energy_grad_acc(pos, grad, r, &mut acc) } else { c.energy_acc(pos, r, &mut acc) }
+                        if G {
+                            c.energy_grad_acc(pos, grad, r, &mut acc)
+                        } else {
+                            c.energy_acc(pos, r, &mut acc)
+                        }
                     }
                 }
                 Segment::Nonbonded if !with_nb => {}
                 Segment::Nonbonded => match &self.nb {
                     Nb::None => {}
                     Nb::Exact(e) => {
-                        e.eval_into::<G>(pos, grad, &mut acc);
+                        e.accumulate::<G, E, ()>(pos, grad, &mut acc, |_| ());
                     }
-                    Nb::Other(o) => acc += if G { o.energy_grad(pos, grad) } else { o.energy(pos) }.total(),
+                    Nb::Other(o) => {
+                        acc += if G {
+                            o.energy_grad(pos, grad)
+                        } else {
+                            o.energy(pos)
+                        }
+                        .total()
+                    }
                 },
             }
         }
         acc
     }
 
-    fn bonded_parallel<const G: bool>(&self, pos: &[f64], grad: &mut [f64]) -> f64 {
+    fn eval_gradient<const E: bool>(&self, pos: &[f64], grad: &mut [f64]) -> f64 {
+        let n3 = 3 * self.n;
+        grad[..n3].fill(0.0);
+        let e = self.eval::<true, E>(pos, grad);
+        for &f in &self.fixed {
+            grad[3 * f..3 * f + 3].fill(0.0);
+        }
+        e
+    }
+
+    fn bonded_parallel<const G: bool, const E: bool>(&self, pos: &[f64], grad: &mut [f64]) -> f64 {
         let b = &*self.bonded;
         let simd = self.simd;
         let len = 3 * self.n;
@@ -377,17 +418,21 @@ impl FastForceField {
             let run = |ch: &Vec<(TableKind, std::ops::Range<usize>)>, buf: &mut [f64]| -> f64 {
                 let mut e = 0.0;
                 for (k, r) in ch {
-                    b.eval::<G>(*k, pos, buf, r.clone(), simd, &mut e);
+                    b.eval_terms::<G, E>(*k, pos, buf, r.clone(), simd, &mut e);
                 }
                 e
             };
             if G {
-                bufs.par_chunks_mut(len).zip(energies.par_iter_mut()).zip(b.chunks.par_iter()).for_each(
-                    |((buf, en), ch)| {
+                bufs.par_chunks_mut(len)
+                    .zip(energies.par_iter_mut())
+                    .zip(b.chunks.par_iter())
+                    .for_each(|((buf, en), ch)| {
                         buf.fill(0.0);
-                        en[0] = run(ch, buf);
-                    },
-                );
+                        let energy = run(ch, buf);
+                        if E {
+                            en[0] = energy;
+                        }
+                    });
                 let nc = b.chunks.len();
                 let bufs: &[f64] = bufs;
                 workspace::reduce_into(grad, len, |k0, k1, out| {
@@ -398,18 +443,22 @@ impl FastForceField {
                     }
                 });
             } else {
-                energies.par_iter_mut().zip(b.chunks.par_iter()).for_each(|(en, ch)| {
-                    en[0] = run(ch, &mut []);
-                });
+                energies
+                    .par_iter_mut()
+                    .zip(b.chunks.par_iter())
+                    .for_each(|(en, ch)| {
+                        en[0] = run(ch, &mut []);
+                    });
             }
             let mut e = 0.0;
-            for en in energies.iter() {
-                e += en[0];
+            if E {
+                for en in energies.iter() {
+                    e += en[0];
+                }
             }
             e
         })
     }
-
 }
 
 impl ForceField for FastForceField {
@@ -417,16 +466,13 @@ impl ForceField for FastForceField {
         self.n
     }
     fn energy(&self, pos: &[f64]) -> f64 {
-        self.eval::<false>(pos, &mut [])
+        self.eval::<false, true>(pos, &mut [])
     }
     fn energy_grad(&self, pos: &[f64], grad: &mut [f64]) -> f64 {
-        let n3 = 3 * self.n;
-        grad[..n3].fill(0.0);
-        let e = self.eval::<true>(pos, grad);
-        for &f in &self.fixed {
-            grad[3 * f..3 * f + 3].fill(0.0);
-        }
-        e
+        self.eval_gradient::<true>(pos, grad)
+    }
+    fn gradient(&self, pos: &[f64], grad: &mut [f64]) {
+        self.eval_gradient::<false>(pos, grad);
     }
     fn energy_breakdown(&self, pos: &[f64]) -> Vec<(String, f64)> {
         let mut out: Vec<(String, f64)> = Vec::new();
@@ -466,6 +512,10 @@ impl ForceField for FastForceField {
             nb.on_accepted_step(pos);
         }
     }
+    fn max_point_step(&self) -> Option<f64> {
+        // only opaque contribs (e.g. MACE) can carry a limit
+        self.opaque_src.as_ref().and_then(|s| s.max_point_step())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -488,19 +538,36 @@ pub struct FastBuilder<B: ForceFieldBuilder + 'static> {
     inner: B,
     opts: FastOptions,
     name: String,
-    cache: Mutex<HashMap<Vec<u64>, Arc<Template>>>,
+    cache: Mutex<HashMap<Vec<u64>, Cached>>,
+}
+
+/// One cached molecular graph: the template and, in approximate mode, the
+/// parameters of the approximate nonbonded backend (typing and charges are
+/// as expensive as the template for large systems).
+#[derive(Clone)]
+struct Cached {
+    template: Arc<Template>,
+    approx: Option<Arc<approx::params::NbParams>>,
 }
 
 impl<B: ForceFieldBuilder + 'static> std::fmt::Debug for FastBuilder<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FastBuilder").field("name", &self.name).field("opts", &self.opts).finish()
+        f.debug_struct("FastBuilder")
+            .field("name", &self.name)
+            .field("opts", &self.opts)
+            .finish()
     }
 }
 
 impl<B: ForceFieldBuilder + 'static> FastBuilder<B> {
     pub fn new(inner: B, opts: FastOptions) -> Self {
         let name = format!("{}/fast", inner.name());
-        FastBuilder { inner, opts, name, cache: Mutex::new(HashMap::new()) }
+        FastBuilder {
+            inner,
+            opts,
+            name,
+            cache: Mutex::new(HashMap::new()),
+        }
     }
     pub fn inner(&self) -> &B {
         &self.inner
@@ -520,20 +587,39 @@ impl<B: ForceFieldBuilder + 'static> FastBuilder<B> {
         &self.inner
     }
 
-    fn template(&self, mol: &Molecule) -> Result<Option<Arc<Template>>> {
+    fn template(&self, mol: &Molecule) -> Result<Option<Cached>> {
         if !self.opts.cache || !compile::is_cacheable_builder(self.inner_any()) {
             return Ok(None);
         }
         let key = compile::graph_key(mol);
-        let hit = self.cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
+        let hit = self
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned();
         if let Some(t) = hit {
             if mol.coords.len() != mol.num_atoms() {
-                return Err(crate::Error::InvalidArgument("molecule has no coordinates".into()));
+                return Err(crate::Error::InvalidArgument(
+                    "molecule has no coordinates".into(),
+                ));
             }
             return Ok(Some(t));
         }
-        let Some(t) = compile::make_template(self.inner_any(), mol, self.opts.parallel_grain)? else { return Ok(None) };
-        let t = Arc::new(t);
+        let want_nb = matches!(self.opts.mode, FastMode::Approximate(_));
+        let Some((t, nb)) = compile::make_template_with_nb(
+            self.inner_any(),
+            mol,
+            self.opts.parallel_grain,
+            want_nb,
+        )?
+        else {
+            return Ok(None);
+        };
+        let t = Cached {
+            template: Arc::new(t),
+            approx: nb.map(Arc::new),
+        };
         let mut c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         if c.len() >= CACHE_CAPACITY {
             c.clear();
@@ -542,19 +628,29 @@ impl<B: ForceFieldBuilder + 'static> FastBuilder<B> {
         Ok(Some(t))
     }
 
-    fn approx_backend(&self, mol: &Molecule) -> Result<Option<Nb>> {
-        match &self.opts.mode {
-            FastMode::Exact => Ok(None),
-            FastMode::Approximate(a) => {
-                #[cfg(feature = "gpu")]
-                if let Some(ctx) = &self.opts.gpu {
-                    let nb = gpu::build_gpu_nonbonded(mol, self.inner_any(), a, ctx)?;
-                    return Ok(Some(Nb::Other(Box::new(nb))));
-                }
-                let nb = approx::build_approx_nonbonded(mol, self.inner_any(), a, self.opts.simd)?;
-                Ok(Some(Nb::Other(Box::new(nb))))
-            }
+    /// The approximate backend in approximate mode, from the cached
+    /// parameters `params` if given (extracted from `mol` otherwise).
+    fn approx_backend(
+        &self,
+        mol: &Molecule,
+        params: Option<Arc<approx::params::NbParams>>,
+    ) -> Result<Option<Nb>> {
+        let FastMode::Approximate(a) = &self.opts.mode else {
+            return Ok(None);
+        };
+        #[cfg(feature = "gpu")]
+        if let Some(ctx) = &self.opts.gpu {
+            let nb = match params {
+                Some(p) => gpu::build_gpu_nonbonded_with(mol, p, a, ctx)?,
+                None => gpu::build_gpu_nonbonded(mol, self.inner_any(), a, ctx)?,
+            };
+            return Ok(Some(Nb::Other(Box::new(nb))));
         }
+        let nb = match params {
+            Some(p) => approx::build_approx_nonbonded_with(mol, p, a, self.opts.simd)?,
+            None => approx::build_approx_nonbonded(mol, self.inner_any(), a, self.opts.simd)?,
+        };
+        Ok(Some(Nb::Other(Box::new(nb))))
     }
 
     fn approx_labels(&self) -> NbLabels {
@@ -566,12 +662,19 @@ impl<B: ForceFieldBuilder + 'static> FastBuilder<B> {
     pub fn build_fast(&self, mol: &Molecule, constraints: &[Constraint]) -> Result<FastForceField> {
         let n = mol.num_atoms();
         let (simd, grain) = (self.opts.simd, self.opts.parallel_grain);
-        if let Some(t) = self.template(mol)? {
-            let (nb, nb_labels) = match self.approx_backend(mol)? {
+        if let Some(Cached {
+            template: t,
+            approx,
+        }) = self.template(mol)?
+        {
+            let (nb, nb_labels) = match self.approx_backend(mol, approx)? {
                 Some(nb) => (nb, self.approx_labels()),
                 None => {
                     let e = t.nb.select(&mol.coords, grain, simd);
-                    let labels = (e.has_vdw().then_some("VdW"), e.has_electrostatics().then_some("Electrostatic"));
+                    let labels = (
+                        e.has_vdw().then_some("VdW"),
+                        e.has_electrostatics().then_some("Electrostatic"),
+                    );
                     (Nb::Exact(e), labels)
                 }
             };
@@ -601,7 +704,7 @@ impl<B: ForceFieldBuilder + 'static> FastBuilder<B> {
         }
         // generic path: compile the wrapped force field
         let ff = self.inner.build(mol, constraints)?;
-        let approx = self.approx_backend(mol)?;
+        let approx = self.approx_backend(mol, None)?;
         let mut c = compile::compile(ff.contribs(), approx.is_some());
         c.bonded.plan(grain);
         let (nb, nb_labels) = match approx {
@@ -609,12 +712,19 @@ impl<B: ForceFieldBuilder + 'static> FastBuilder<B> {
             None if c.nb.is_empty() => (Nb::None, (None, None)),
             None => {
                 let e = std::mem::take(&mut c.nb).finish(n, grain, simd);
-                let labels = (e.has_vdw().then_some("VdW"), e.has_electrostatics().then_some("Electrostatic"));
+                let labels = (
+                    e.has_vdw().then_some("VdW"),
+                    e.has_electrostatics().then_some("Electrostatic"),
+                );
                 (Nb::Exact(e), labels)
             }
         };
         let fixed = ff.fixed_points().to_vec();
-        let opaque_src = if c.opaque.is_empty() { None } else { Some(Arc::new(ff)) };
+        let opaque_src = if c.opaque.is_empty() {
+            None
+        } else {
+            Some(Arc::new(ff))
+        };
         Ok(FastForceField::assemble(Parts {
             n,
             bonded: Arc::new(c.bonded),

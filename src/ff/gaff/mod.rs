@@ -56,7 +56,9 @@ use crate::error::{Error, Result};
 use crate::ff::{Constraint, ContribForceField, ForceFieldBuilder};
 
 pub use builder::GaffAssignment;
-pub use params::{AngleParam, AtomTypeInfo, BondParam, GaffParams, GaffVariant, TorsionTerm, VdwParam};
+pub use params::{
+    AngleParam, AtomTypeInfo, BondParam, GaffParams, GaffVariant, TorsionTerm, VdwParam,
+};
 pub use terms::{CoulombContrib, FourierTorsionContrib, HarmonicAngleContrib};
 
 /// `e² / (4 π ε0)` in kcal·Å/mol (from the CODATA constants; none of the
@@ -115,9 +117,11 @@ impl GaffBuilder {
 
     fn check_charges(&self, mol: &Molecule) -> Result<()> {
         match &self.charges {
-            Some(q) if q.len() != mol.num_atoms() => {
-                Err(Error::InvalidArgument(format!("GAFF: {} charges for {} atoms", q.len(), mol.num_atoms())))
-            }
+            Some(q) if q.len() != mol.num_atoms() => Err(Error::InvalidArgument(format!(
+                "GAFF: {} charges for {} atoms",
+                q.len(),
+                mol.num_atoms()
+            ))),
             _ => Ok(()),
         }
     }

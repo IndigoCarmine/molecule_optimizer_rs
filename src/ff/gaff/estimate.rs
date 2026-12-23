@@ -67,7 +67,9 @@ const TABLE3: [(usize, usize, f64, f64); 52] = [
 ];
 
 /// Table 4: `Z` per element of [`ELEMENTS`].
-const TABLE4_Z: [f64; 10] = [0.784, 1.183, 1.212, 1.219, 1.166, 1.272, 1.378, 1.398, 1.620, 1.280];
+const TABLE4_Z: [f64; 10] = [
+    0.784, 1.183, 1.212, 1.219, 1.166, 1.272, 1.378, 1.398, 1.620, 1.280,
+];
 
 /// Table 4: `C` of the central element (C, N, O, P, S only).
 fn table4_c(z: u8) -> Option<f64> {
@@ -83,7 +85,10 @@ fn table4_c(z: u8) -> Option<f64> {
 
 fn table3(i: usize, j: usize) -> Option<(f64, f64)> {
     let (i, j) = (i.min(j), i.max(j));
-    TABLE3.iter().find(|t| t.0 == i && t.1 == j).map(|t| (t.2, t.3))
+    TABLE3
+        .iter()
+        .find(|t| t.0 == i && t.1 == j)
+        .map(|t| (t.2, t.3))
 }
 
 /// Exponent `m` of eq. (3).
@@ -102,7 +107,11 @@ pub fn bond_force_constant(z1: u8, z2: u8, r: f64) -> Option<f64> {
             let (rii, ln_kii) = table3(i, i)?;
             let (rjj, ln_kjj) = table3(j, j)?;
             let (wi, wj) = ((r - rjj).abs(), (r - rii).abs());
-            if wi + wj == 0.0 { 0.5 * (ln_kii.exp() + ln_kjj.exp()) } else { (ln_kii.exp() * wi + ln_kjj.exp() * wj) / (wi + wj) }
+            if wi + wj == 0.0 {
+                0.5 * (ln_kii.exp() + ln_kjj.exp())
+            } else {
+                (ln_kii.exp() * wi + ln_kjj.exp() * wj) / (wi + wj)
+            }
         }
     };
     Some(kij / r.powf(BOND_POWER))
@@ -118,7 +127,14 @@ pub fn bond_force_constant(z1: u8, z2: u8, r: f64) -> Option<f64> {
 /// GAFF 1.81 to within 0.1 % (median ratio 1.0000 over 5299 angles). The
 /// GAFF 2.x tables were refitted and are on average 13-25 % stiffer than
 /// this rule.
-pub fn angle_force_constant(zi: u8, zj: u8, zk: u8, r_ij: f64, r_jk: f64, theta_deg: f64) -> Option<f64> {
+pub fn angle_force_constant(
+    zi: u8,
+    zj: u8,
+    zk: u8,
+    r_ij: f64,
+    r_jk: f64,
+    theta_deg: f64,
+) -> Option<f64> {
     let (zi, zk) = (TABLE4_Z[slot(zi)?], TABLE4_Z[slot(zk)?]);
     let cj = table4_c(zj)?;
     let theta = theta_deg.to_radians();
@@ -160,7 +176,10 @@ mod tests {
         let k = angle_force_constant(6, 6, 1, 1.5375, 1.0969, 109.80).unwrap();
         assert!((k - 46.3).abs() < 0.05, "{k}");
         // unequal bonds are softer (eq. 6)
-        assert!(angle_force_constant(1, 6, 17, 1.09, 1.80, 108.0).unwrap() < angle_force_constant(1, 6, 17, 1.445, 1.445, 108.0).unwrap());
+        assert!(
+            angle_force_constant(1, 6, 17, 1.09, 1.80, 108.0).unwrap()
+                < angle_force_constant(1, 6, 17, 1.445, 1.445, 108.0).unwrap()
+        );
         assert!(angle_force_constant(6, 9, 6, 1.4, 1.4, 109.0).is_none());
     }
 }

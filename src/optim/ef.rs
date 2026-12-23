@@ -34,7 +34,13 @@ const GMIN: f64 = 5.0;
 fn step_coeffs(eig: &DVector<f64>, fx: &DVector<f64>, lambda: f64) -> DVector<f64> {
     DVector::from_iterator(
         eig.len(),
-        eig.iter().zip(fx.iter()).map(|(&e, &f)| if f == 0.0 || (lambda == 0.0 && e.abs() < 1e-2) { 0.0 } else { f / (lambda - e) }),
+        eig.iter().zip(fx.iter()).map(|(&e, &f)| {
+            if f == 0.0 || (lambda == 0.0 && e.abs() < 1e-2) {
+                0.0
+            } else {
+                f / (lambda - e)
+            }
+        }),
     )
 }
 
@@ -64,7 +70,12 @@ fn bisect(hi: f64, below: impl Fn(f64) -> bool) -> f64 {
 
 /// `formd`: step (eigenvector basis) and the shift λ.
 fn form_step(eig: &DVector<f64>, fx: &DVector<f64>, dmax: f64, last: f64) -> (DVector<f64>, f64) {
-    let lowest = eig.iter().zip(fx.iter()).filter(|(_, f)| **f != 0.0).map(|(e, _)| *e).fold(f64::INFINITY, f64::min);
+    let lowest = eig
+        .iter()
+        .zip(fx.iter())
+        .filter(|(_, f)| **f != 0.0)
+        .map(|(e, _)| *e)
+        .fold(f64::INFINITY, f64::min);
     if lowest > 0.0 {
         let d = step_coeffs(eig, fx, 0.0);
         if d.norm() < dmax + 1e-6 {
@@ -73,7 +84,13 @@ fn form_step(eig: &DVector<f64>, fx: &DVector<f64>, dmax: f64, last: f64) -> (DV
     }
     let top = lowest.min(0.0);
     // rational function step: λ = Σ F_i² / (λ - b_i), the root below min(b_1, 0)
-    let sum = |l: f64| -> f64 { eig.iter().zip(fx.iter()).filter(|(_, f)| **f != 0.0).map(|(e, f)| f * f / (l - e)).sum() };
+    let sum = |l: f64| -> f64 {
+        eig.iter()
+            .zip(fx.iter())
+            .filter(|(_, f)| **f != 0.0)
+            .map(|(e, f)| f * f / (l - e))
+            .sum()
+    };
     let lambda = bisect(top, |l| sum(l) > l);
     let mut d = step_coeffs(eig, fx, lambda);
     let len = d.norm();
@@ -99,9 +116,20 @@ fn update_hessian(h: &mut DMatrix<f64>, d: &DVector<f64>, y: &DVector<f64>) {
     h.ger(-1.0 / dhd, &hd, &hd, 1.0);
 }
 
-pub(super) fn minimize_ef_impl(ff: &dyn ForceField, pos: &mut [f64], opts: &MinimizeOptions, endless: bool, observer: &mut dyn Observer) -> MinimizeResult {
+pub(super) fn minimize_ef_impl(
+    ff: &dyn ForceField,
+    pos: &mut [f64],
+    opts: &MinimizeOptions,
+    endless: bool,
+    observer: &mut dyn Observer,
+) -> MinimizeResult {
     let n = pos.len();
-    let finish = |status, energy, iterations| MinimizeResult { status, energy, iterations, grad_rms: 0.0 };
+    let finish = |status, energy, iterations| MinimizeResult {
+        status,
+        energy,
+        iterations,
+        grad_rms: 0.0,
+    };
     let mut grad = DVector::zeros(n);
     let mut energy = ff.energy_grad(pos, grad.as_mut_slice());
     let initial = || DMatrix::from_diagonal_element(n, n, INITIAL_HESSIAN);
@@ -139,11 +167,16 @@ pub(super) fn minimize_ef_impl(ff: &dyn ForceField, pos: &mut [f64], opts: &Mini
         }
         // longer steps while the gradient keeps its direction
         accel = match &old_grad {
-            Some(o) if it > 5 && gnorm > 0.0 && grad.dot(o) / (gnorm * o.norm()) > 0.9 => accel * 1.5,
+            Some(o) if it > 5 && gnorm > 0.0 && grad.dot(o) / (gnorm * o.norm()) > 0.9 => {
+                accel * 1.5
+            }
             _ => 1.0,
         };
 
-        let SymmetricEigen { mut eigenvalues, eigenvectors } = hess.clone().symmetric_eigen();
+        let SymmetricEigen {
+            mut eigenvalues,
+            eigenvectors,
+        } = hess.clone().symmetric_eigen();
         let mut fx = eigenvectors.tr_mul(&grad);
         for (e, f) in eigenvalues.iter_mut().zip(fx.iter_mut()) {
             if e.abs() < 1e-6 {
@@ -212,9 +245,22 @@ pub(super) fn minimize_ef_impl(ff: &dyn ForceField, pos: &mut [f64], opts: &Mini
             }
             None => return finish(MinimizeStatus::MaxIterations, energy, it),
         }
-        if let ControlFlow::Break(()) = observer.on_iteration(&IterationInfo { iteration: it, pos, energy, grad: grad.as_slice() }) {
+        if let ControlFlow::Break(()) = observer.on_iteration(&IterationInfo {
+            iteration: it,
+            pos,
+            energy,
+            grad: grad.as_slice(),
+        }) {
             return finish(MinimizeStatus::Cancelled, energy, it);
         }
     }
-    finish(if n == 0 { MinimizeStatus::Converged } else { MinimizeStatus::MaxIterations }, energy, it)
+    finish(
+        if n == 0 {
+            MinimizeStatus::Converged
+        } else {
+            MinimizeStatus::MaxIterations
+        },
+        energy,
+        it,
+    )
 }

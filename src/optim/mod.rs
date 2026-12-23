@@ -4,13 +4,15 @@
 //! (BSD-3-Clause, Copyright (C) 2004-2008 Greg Landrum and Rational
 //! Discovery LLC), including the gradient scaling performed by RDKit's
 //! `ForceField::minimize`. An L-BFGS variant using the same line search is
-//! provided for large systems.
+//! provided for large systems. [`fire`] is a damped-dynamics minimizer
+//! (one gradient per step, no line search) for very large systems.
 //!
 //! [`ef`] is a port of the minimization part of MOPAC's eigenvector-following
 //! optimizer (OpenMOPAC, Apache-2.0).
 
 pub mod bfgs;
 pub mod ef;
+pub mod fire;
 
 use crate::ff::ForceField;
 use std::ops::ControlFlow;
@@ -22,8 +24,16 @@ pub enum Algorithm {
     #[default]
     Auto,
     Bfgs,
+    /// BFGS with a line search initialized from the previous accepted step.
+    /// Uses the BFGS convergence criteria but may reach a different local
+    /// minimum.
+    AdaptiveBfgs,
     /// Limited-memory BFGS with the given history size.
     Lbfgs(usize),
+    /// FIRE ([`fire`]) with [`fire::FireOptions`] defaults, except that
+    /// `max_iters` is the number of FIRE steps and `force_tol` the largest
+    /// per-atom force norm (RDKit gradient scaling does not apply).
+    Fire,
     /// MOPAC's eigenvector following (rational function optimization with a
     /// trust radius and an explicit Hessian, see [`ef`]). Needs few energy
     /// evaluations, but diagonalizes the Hessian in every iteration: meant
@@ -85,7 +95,12 @@ impl MinimizeOptions {
     /// MOPAC's settings with the keyword `PRECISE`: [`Algorithm::Ef`] until
     /// the gradient norm is below 0.05 kcal/mol/Å, at most 2000 iterations.
     pub fn mopac() -> Self {
-        MinimizeOptions { max_iters: 2000, force_tol: 0.05, algorithm: Algorithm::Ef, ..Default::default() }
+        MinimizeOptions {
+            max_iters: 2000,
+            force_tol: 0.05,
+            algorithm: Algorithm::Ef,
+            ..Default::default()
+        }
     }
 
     /// `true` in endless mode (`force_tol <= 0`, see [`force_tol`](Self::force_tol)).
@@ -184,7 +199,17 @@ pub fn minimize_with(
         a => a,
     };
     let mut res = match alg {
-        Algorithm::Lbfgs(m) => bfgs::minimize_lbfgs_impl(ff, pos, opts, m.max(1), endless, observer),
+        Algorithm::Lbfgs(m) => {
+            bfgs::minimize_lbfgs_impl(ff, pos, opts, m.max(1), endless, observer)
+        }
+        Algorithm::Fire => {
+            let fo = fire::FireOptions {
+                max_iters: opts.max_iters,
+                force_tol: opts.force_tol,
+                ..fire::FireOptions::default()
+            };
+            fire::fire_impl(ff, pos, &fo, endless, observer)
+        }
         Algorithm::Ef => ef::minimize_ef_impl(ff, pos, opts, endless, observer),
         _ => bfgs::minimize_bfgs_impl(ff, pos, opts, endless, observer),
     };

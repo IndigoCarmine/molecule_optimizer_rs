@@ -12,6 +12,10 @@
 //!   ([`ff::uff`], [`ff::mmff`])
 //! * initial conformers are generated with a port of RDKit's ETKDG
 //!   ([`distgeom`])
+//! * a collider model for fast clash removal in very large systems
+//!   (soft-sphere repulsion and distance springs, [`collider`])
+//! * machine-learned potentials ([`ml`]): MACE on libtorch through `tch`
+//!   (cargo feature `mace`)
 //!
 //! Large parts of this crate are ports of the RDKit
 //! (<https://github.com/rdkit/rdkit>), which is distributed under the
@@ -23,9 +27,14 @@
 // The ported numerical / graph code deliberately mirrors RDKit's C++ control
 // flow (index loops, nested conditions) to keep the port reviewable against
 // the original and floating-point operation order identical.
-#![allow(clippy::needless_range_loop, clippy::collapsible_if, clippy::collapsible_match)]
+#![allow(
+    clippy::needless_range_loop,
+    clippy::collapsible_if,
+    clippy::collapsible_match
+)]
 
 pub mod calc;
+pub mod collider;
 pub mod core;
 pub mod depict;
 pub mod distgeom;
@@ -33,6 +42,7 @@ pub mod error;
 pub mod fast;
 pub mod ff;
 pub mod io;
+pub mod ml;
 pub mod mopac;
 pub mod optim;
 pub mod perception;

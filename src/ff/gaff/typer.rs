@@ -44,12 +44,28 @@ pub const ELECTRON_WITHDRAWING: [u8; 5] = [7, 8, 9, 17, 35];
 /// Pairs of equivalent types: bonds between atoms of the same type of a
 /// pair are single bonds, bonds between the two types are double (for
 /// `cp`/`cq`: aromatic) bonds.
-pub const PAIRED_TYPES: [(&str, &str); 8] =
-    [("cc", "cd"), ("ce", "cf"), ("cg", "ch"), ("nc", "nd"), ("ne", "nf"), ("pc", "pd"), ("pe", "pf"), ("cp", "cq")];
+pub const PAIRED_TYPES: [(&str, &str); 8] = [
+    ("cc", "cd"),
+    ("ce", "cf"),
+    ("cg", "ch"),
+    ("nc", "nd"),
+    ("ne", "nf"),
+    ("pc", "pd"),
+    ("pe", "pf"),
+    ("cp", "cq"),
+];
 
 /// The other type of a pair of [`PAIRED_TYPES`].
 pub fn paired_type(t: &str) -> Option<&'static str> {
-    PAIRED_TYPES.iter().find_map(|&(a, b)| if a == t { Some(b) } else if b == t { Some(a) } else { None })
+    PAIRED_TYPES.iter().find_map(|&(a, b)| {
+        if a == t {
+            Some(b)
+        } else if b == t {
+            Some(a)
+        } else {
+            None
+        }
+    })
 }
 
 /// The basic type (Table 1, Nos. 1-35) that a special type refines.
@@ -110,7 +126,11 @@ impl Ctx<'_> {
         self.kek.bond(b).order
     }
     fn n_order(&self, i: usize, o: BondOrder) -> usize {
-        self.m.atom_bonds(i).iter().filter(|&&(_, b)| self.order(b) == o).count()
+        self.m
+            .atom_bonds(i)
+            .iter()
+            .filter(|&&(_, b)| self.order(b) == o)
+            .count()
     }
     fn has_double(&self, i: usize) -> bool {
         self.n_order(i, BondOrder::Double) > 0
@@ -132,7 +152,11 @@ impl Ctx<'_> {
     }
     /// The first candidate that the parameter file has.
     fn pick(&self, cands: &[&'static str]) -> &'static str {
-        cands.iter().copied().find(|t| self.params.has_type(t)).unwrap_or("")
+        cands
+            .iter()
+            .copied()
+            .find(|t| self.params.has_type(t))
+            .unwrap_or("")
     }
     /// Double bond to O or S (`Some(true)` = to S only).
     fn carbonyl(&self, i: usize) -> Option<bool> {
@@ -161,15 +185,26 @@ impl Ctx<'_> {
     }
     /// Nitrogen with three neighbours, two of them terminal oxygens.
     fn nitro(&self, i: usize) -> bool {
-        self.deg(i) == 3 && self.m.neighbors(i).filter(|&j| self.z(j) == 8 && self.deg(j) == 1).count() >= 2
+        self.deg(i) == 3
+            && self
+                .m
+                .neighbors(i)
+                .filter(|&j| self.z(j) == 8 && self.deg(j) == 1)
+                .count()
+                >= 2
     }
     /// Atom with a multiple bond and a single bond to a conjugating atom.
     fn inner(&self, i: usize) -> bool {
-        self.m.atom_bonds(i).iter().any(|&(j, b)| self.order(b) == BondOrder::Single && self.conj_partner(j))
+        self.m
+            .atom_bonds(i)
+            .iter()
+            .any(|&(j, b)| self.order(b) == BondOrder::Single && self.conj_partner(j))
     }
     /// Hypervalent S / P bonded to an unsaturated C, N or P atom.
     fn hetero_conj(&self, i: usize) -> bool {
-        self.m.neighbors(i).any(|j| self.deg(j) > 1 && matches!(self.z(j), 6 | 7 | 15) && self.unsat[j])
+        self.m
+            .neighbors(i)
+            .any(|j| self.deg(j) > 1 && matches!(self.z(j), 6 | 7 | 15) && self.unsat[j])
     }
 
     fn carbon(&self, i: usize) -> &'static str {
@@ -191,14 +226,25 @@ impl Ctx<'_> {
             if let Some(thio) = self.carbonyl(i) {
                 return if thio { self.pick(&["cs", "c"]) } else { "c" };
             }
-            if !self.arom(i) && self.m.neighbors(i).all(|j| self.z(j) == 7) && self.params.has_type("cz") {
+            if !self.arom(i)
+                && self.m.neighbors(i).all(|j| self.z(j) == 7)
+                && self.params.has_type("cz")
+            {
                 return "cz";
             }
             if self.pure[i] {
                 // bridge atom: bonded to another pure aromatic carbon through
                 // a bond that is not part of a pure aromatic ring
-                let bridge = self.m.atom_bonds(i).iter().any(|&(j, b)| self.z(j) == 6 && self.pure[j] && !self.pure_bond[b]);
-                return if bridge { self.pick(&["cp", "ca"]) } else { "ca" };
+                let bridge = self
+                    .m
+                    .atom_bonds(i)
+                    .iter()
+                    .any(|&(j, b)| self.z(j) == 6 && self.pure[j] && !self.pure_bond[b]);
+                return if bridge {
+                    self.pick(&["cp", "ca"])
+                } else {
+                    "ca"
+                };
             }
             if self.ring3(i) {
                 return self.pick(&["cu", "c2"]);
@@ -210,16 +256,28 @@ impl Ctx<'_> {
                 return self.pick(&["cc", "c2"]);
             }
             if self.has_double(i) && self.inner(i) {
-                return if self.in_ring(i) { self.pick(&["cc", "c2"]) } else { self.pick(&["ce", "c2"]) };
+                return if self.in_ring(i) {
+                    self.pick(&["cc", "c2"])
+                } else {
+                    self.pick(&["ce", "c2"])
+                };
             }
             return "c2";
         }
         if deg == 2 {
             if self.has_triple(i) {
-                return if self.inner(i) { self.pick(&["cg", "c1"]) } else { "c1" };
+                return if self.inner(i) {
+                    self.pick(&["cg", "c1"])
+                } else {
+                    "c1"
+                };
             }
             if self.n_order(i, BondOrder::Double) == 1 {
-                return if self.arom(i) { self.pick(&["cc", "c2"]) } else { "c2" };
+                return if self.arom(i) {
+                    self.pick(&["cc", "c2"])
+                } else {
+                    "c2"
+                };
             }
         }
         "c1"
@@ -238,7 +296,11 @@ impl Ctx<'_> {
                 } else if self.arom(i) {
                     self.pick(&["nc", "n2"])
                 } else if self.has_double(i) && self.inner(i) {
-                    if self.in_ring(i) { self.pick(&["nc", "n2"]) } else { self.pick(&["ne", "n2"]) }
+                    if self.in_ring(i) {
+                        self.pick(&["nc", "n2"])
+                    } else {
+                        self.pick(&["ne", "n2"])
+                    }
                 } else {
                     "n2"
                 }
@@ -253,7 +315,10 @@ impl Ctx<'_> {
                 if self.arom(i) || self.has_double(i) {
                     return "na";
                 }
-                let amide = self.m.neighbors(i).any(|j| self.z(j) == 6 && self.carbonyl(j).is_some());
+                let amide = self
+                    .m
+                    .neighbors(i)
+                    .any(|j| self.z(j) == 6 && self.carbonyl(j).is_some());
                 if amide {
                     return match (r3, r4, nh) {
                         (true, _, _) => self.pick(&["ni", "n"]),
@@ -355,14 +420,22 @@ impl Ctx<'_> {
                 } else if self.arom(i) {
                     self.pick(&["pc", "p2"])
                 } else if self.has_double(i) && self.inner(i) {
-                    if self.in_ring(i) { self.pick(&["pc", "p2"]) } else { self.pick(&["pe", "p2"]) }
+                    if self.in_ring(i) {
+                        self.pick(&["pc", "p2"])
+                    } else {
+                        self.pick(&["pe", "p2"])
+                    }
                 } else {
                     "p2"
                 }
             }
             3 => {
                 if self.has_double(i) || self.m.atom(i).formal_charge > 0 {
-                    if self.hetero_conj(i) { self.pick(&["px", "p4"]) } else { "p4" }
+                    if self.hetero_conj(i) {
+                        self.pick(&["px", "p4"])
+                    } else {
+                        "p4"
+                    }
                 } else {
                     "p3"
                 }
@@ -379,12 +452,20 @@ impl Ctx<'_> {
     }
 
     fn hydrogen(&self, i: usize, heavy: &[&'static str]) -> &'static str {
-        let Some(a) = self.m.neighbors(i).next() else { return "" };
+        let Some(a) = self.m.neighbors(i).next() else {
+            return "";
+        };
         match self.z(a) {
             6 => {
-                let ewg = self.m.neighbors(a).filter(|&j| ELECTRON_WITHDRAWING.contains(&self.z(j))).count();
+                let ewg = self
+                    .m
+                    .neighbors(a)
+                    .filter(|&j| ELECTRON_WITHDRAWING.contains(&self.z(j)))
+                    .count();
                 if self.deg(a) >= 4 {
-                    let cation = self.m.neighbors(a).any(|j| self.z(j) == 7 && self.deg(j) == 4 && self.m.atom(j).formal_charge > 0);
+                    let cation = self.m.neighbors(a).any(|j| {
+                        self.z(j) == 7 && self.deg(j) == 4 && self.m.atom(j).formal_charge > 0
+                    });
                     if cation && self.params.has_type("hx") {
                         return "hx";
                     }
@@ -431,9 +512,11 @@ fn pure_aromatic(m: &Molecule, kek: &Molecule, rings: &RingInfo) -> (Vec<bool>, 
         let ok = ring.iter().all(|&i| {
             m.atom(i).is_aromatic
                 && matches!(m.atom(i).atomic_num, 6 | 7 | 15)
-                && m.atom_bonds(i)
-                    .iter()
-                    .any(|&(j, b)| kek.bond(b).order == BondOrder::Double && m.bond(b).is_aromatic && m.atom(j).is_aromatic)
+                && m.atom_bonds(i).iter().any(|&(j, b)| {
+                    kek.bond(b).order == BondOrder::Double
+                        && m.bond(b).is_aromatic
+                        && m.atom(j).is_aromatic
+                })
         });
         if ok {
             for &i in ring {
@@ -451,7 +534,11 @@ fn pure_aromatic(m: &Molecule, kek: &Molecule, rings: &RingInfo) -> (Vec<bool>, 
 /// `differ(bond)` tells whether the two ends of a bond between such atoms
 /// get different types. Returns the atoms of bonds that cannot be
 /// satisfied.
-fn two_colour(m: &Molecule, member: &[bool], differ: impl Fn(usize) -> bool) -> (Vec<bool>, Vec<(usize, usize)>) {
+fn two_colour(
+    m: &Molecule,
+    member: &[bool],
+    differ: impl Fn(usize) -> bool,
+) -> (Vec<bool>, Vec<(usize, usize)>) {
     let n = m.num_atoms();
     let mut colour: Vec<Option<bool>> = vec![None; n];
     let mut conflicts = Vec::new();
@@ -487,14 +574,19 @@ fn two_colour(m: &Molecule, member: &[bool], differ: impl Fn(usize) -> bool) -> 
             }
         }
     }
-    (colour.into_iter().map(|c| c.unwrap_or(false)).collect(), conflicts)
+    (
+        colour.into_iter().map(|c| c.unwrap_or(false)).collect(),
+        conflicts,
+    )
 }
 
 /// Assigns GAFF atom types to `mol`, which must be in the perceived form of
 /// [`crate::ff::assign::normalized`] with all hydrogens as atoms.
 pub(crate) fn assign_types(mol: &Molecule, params: &GaffParams) -> Result<Typing> {
     if mol.has_hidden_hydrogens() {
-        return Err(Error::InvalidArgument("GAFF needs all hydrogens as explicit atoms".into()));
+        return Err(Error::InvalidArgument(
+            "GAFF needs all hydrogens as explicit atoms".into(),
+        ));
     }
     let n = mol.num_atoms();
     let kek = perception::kekulized_copy(mol)?;
@@ -504,9 +596,22 @@ pub(crate) fn assign_types(mol: &Molecule, params: &GaffParams) -> Result<Typing
     };
     let (pure, pure_bond) = pure_aromatic(mol, &kek, &rings);
     let unsat: Vec<bool> = (0..n)
-        .map(|i| pure[i] || mol.atom_bonds(i).iter().any(|&(_, b)| matches!(kek.bond(b).order, BondOrder::Double | BondOrder::Triple)))
+        .map(|i| {
+            pure[i]
+                || mol.atom_bonds(i).iter().any(|&(_, b)| {
+                    matches!(kek.bond(b).order, BondOrder::Double | BondOrder::Triple)
+                })
+        })
         .collect();
-    let cx = Ctx { m: mol, kek, rings, params, pure, pure_bond, unsat };
+    let cx = Ctx {
+        m: mol,
+        kek,
+        rings,
+        params,
+        pure,
+        pure_bond,
+        unsat,
+    };
 
     let mut types: Vec<&'static str> = vec![""; n];
     for (i, t) in types.iter_mut().enumerate() {
@@ -532,7 +637,10 @@ pub(crate) fn assign_types(mol: &Molecule, params: &GaffParams) -> Result<Typing
     // paired types: same type across single bonds, different types across
     // multiple bonds (cp/cq: across the bonds of the aromatic rings)
     let mut warnings = Vec::new();
-    let conj: Vec<bool> = types.iter().map(|t| matches!(*t, "cc" | "ce" | "cg" | "nc" | "ne" | "pc" | "pe")).collect();
+    let conj: Vec<bool> = types
+        .iter()
+        .map(|t| matches!(*t, "cc" | "ce" | "cg" | "nc" | "ne" | "pc" | "pe"))
+        .collect();
     let (second, conflicts) = two_colour(mol, &conj, |b| cx.order(b) != BondOrder::Single);
     let bridge: Vec<bool> = types.iter().map(|t| *t == "cp").collect();
     let (second_bridge, bridge_conflicts) = two_colour(mol, &bridge, |b| cx.pure_bond[b]);
@@ -552,7 +660,10 @@ pub(crate) fn assign_types(mol: &Molecule, params: &GaffParams) -> Result<Typing
     }
     for (i, t) in types.iter().enumerate() {
         if t.is_empty() {
-            warnings.push(format!("atom {i} ({}) has no GAFF atom type", mol.atom(i).symbol()));
+            warnings.push(format!(
+                "atom {i} ({}) has no GAFF atom type",
+                mol.atom(i).symbol()
+            ));
         }
     }
     Ok(Typing { types, warnings })

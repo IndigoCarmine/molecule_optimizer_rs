@@ -4,7 +4,14 @@
 use std::ops::{Add, Div, Mul, Neg, Sub};
 
 pub(crate) trait Real:
-    Copy + Add<Output = Self> + Sub<Output = Self> + Mul<Output = Self> + Div<Output = Self> + Neg<Output = Self> + Mul<f64, Output = Self> + Add<f64, Output = Self>
+    Copy
+    + Add<Output = Self>
+    + Sub<Output = Self>
+    + Mul<Output = Self>
+    + Div<Output = Self>
+    + Neg<Output = Self>
+    + Mul<f64, Output = Self>
+    + Add<f64, Output = Self>
 {
     fn cst(v: f64) -> Self;
     fn val(self) -> f64;
@@ -42,7 +49,10 @@ impl Dual {
     }
     #[inline(always)]
     fn chain(self, v: f64, f: f64) -> Self {
-        Dual { v, d: self.d.map(|x| x * f) }
+        Dual {
+            v,
+            d: self.d.map(|x| x * f),
+        }
     }
 }
 
@@ -55,14 +65,20 @@ impl Add for Dual {
     type Output = Self;
     #[inline(always)]
     fn add(self, o: Self) -> Self {
-        Dual { v: self.v + o.v, d: zip(self.d, o.d, |a, b| a + b) }
+        Dual {
+            v: self.v + o.v,
+            d: zip(self.d, o.d, |a, b| a + b),
+        }
     }
 }
 impl Sub for Dual {
     type Output = Self;
     #[inline(always)]
     fn sub(self, o: Self) -> Self {
-        Dual { v: self.v - o.v, d: zip(self.d, o.d, |a, b| a - b) }
+        Dual {
+            v: self.v - o.v,
+            d: zip(self.d, o.d, |a, b| a - b),
+        }
     }
 }
 #[allow(clippy::suspicious_arithmetic_impl)] // product rule
@@ -70,7 +86,10 @@ impl Mul for Dual {
     type Output = Self;
     #[inline(always)]
     fn mul(self, o: Self) -> Self {
-        Dual { v: self.v * o.v, d: zip(self.d, o.d, |a, b| a * o.v + self.v * b) }
+        Dual {
+            v: self.v * o.v,
+            d: zip(self.d, o.d, |a, b| a * o.v + self.v * b),
+        }
     }
 }
 impl Div for Dual {
@@ -79,7 +98,10 @@ impl Div for Dual {
     fn div(self, o: Self) -> Self {
         let r = 1.0 / o.v;
         let q = self.v * r;
-        Dual { v: q, d: zip(self.d, o.d, |a, b| (a - q * b) * r) }
+        Dual {
+            v: q,
+            d: zip(self.d, o.d, |a, b| (a - q * b) * r),
+        }
     }
 }
 impl Neg for Dual {
@@ -100,7 +122,10 @@ impl Add<f64> for Dual {
     type Output = Self;
     #[inline(always)]
     fn add(self, o: f64) -> Self {
-        Dual { v: self.v + o, d: self.d }
+        Dual {
+            v: self.v + o,
+            d: self.d,
+        }
     }
 }
 impl Real for Dual {

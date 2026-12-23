@@ -6,9 +6,12 @@ use super::engine::{Engine, SysRef};
 use crate::core::Molecule;
 use crate::error::Result;
 use crate::fast::ApproxOptions;
-use crate::fast::approx::{ApproxNonbonded, PairListStats, build_approx_nonbonded};
+use crate::fast::approx::params::NbParams;
+use crate::fast::approx::{
+    ApproxNonbonded, PairListStats, build_approx_nonbonded, build_approx_nonbonded_with,
+};
 use crate::fast::backend::{NonbondedBackend, NonbondedEnergy};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// GPU nonbonded backend (approximate mode, `f32` kernels).
 ///
@@ -26,16 +29,43 @@ pub struct WgpuNonbonded {
 
 impl std::fmt::Debug for WgpuNonbonded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WgpuNonbonded").field("adapter", &self.ctx.adapter_info().name).field("cpu", &self.cpu).finish()
+        f.debug_struct("WgpuNonbonded")
+            .field("adapter", &self.ctx.adapter_info().name)
+            .field("cpu", &self.cpu)
+            .finish()
     }
 }
 
 /// Builds the GPU nonbonded backend for `mol` (same arguments as
 /// [`build_approx_nonbonded`]; PME spline orders up to 12).
-pub fn build_gpu_nonbonded(mol: &Molecule, inner_builder: &dyn std::any::Any, opts: &ApproxOptions, ctx: &GpuContext) -> Result<WgpuNonbonded> {
+pub fn build_gpu_nonbonded(
+    mol: &Molecule,
+    inner_builder: &dyn std::any::Any,
+    opts: &ApproxOptions,
+    ctx: &GpuContext,
+) -> Result<WgpuNonbonded> {
     let cpu = build_approx_nonbonded(mol, inner_builder, opts, true)?;
+    wrap(cpu, ctx)
+}
+
+/// [`build_gpu_nonbonded`] with the parameters already extracted.
+pub(crate) fn build_gpu_nonbonded_with(
+    mol: &Molecule,
+    params: Arc<NbParams>,
+    opts: &ApproxOptions,
+    ctx: &GpuContext,
+) -> Result<WgpuNonbonded> {
+    let cpu = build_approx_nonbonded_with(mol, params, opts, true)?;
+    wrap(cpu, ctx)
+}
+
+fn wrap(cpu: ApproxNonbonded, ctx: &GpuContext) -> Result<WgpuNonbonded> {
     let engine = Engine::new(ctx, &[&cpu], true)?;
-    Ok(WgpuNonbonded { cpu, engine: Mutex::new(engine), ctx: ctx.clone() })
+    Ok(WgpuNonbonded {
+        cpu,
+        engine: Mutex::new(engine),
+        ctx: ctx.clone(),
+    })
 }
 
 impl WgpuNonbonded {
@@ -80,7 +110,15 @@ impl WgpuNonbonded {
         assert!(pos.len() >= 3 * n, "position vector too short");
         let list = self.cpu.current_list(pos);
         let mut eng = self.lock();
-        eng.evaluate(&[SysRef { nb: &self.cpu, tmpl: 0, list, pos }], grad.is_some());
+        eng.evaluate(
+            &[SysRef {
+                nb: &self.cpu,
+                tmpl: 0,
+                list,
+                pos,
+            }],
+            grad.is_some(),
+        );
         if let Some(g) = grad {
             for (o, &v) in g[..3 * n].iter_mut().zip(&eng.r_grad[..3 * n]) {
                 *o += v as f64;

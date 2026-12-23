@@ -20,7 +20,10 @@ pub struct ScfOptions {
 
 impl Default for ScfOptions {
     fn default() -> Self {
-        ScfOptions { tolerance: 1e-7, max_iters: 100 }
+        ScfOptions {
+            tolerance: 1e-7,
+            max_iters: 100,
+        }
     }
 }
 
@@ -61,7 +64,14 @@ impl Hamiltonian {
     pub fn new(atomic_numbers: &[u8], charge: i32) -> Result<Self> {
         let elements = atomic_numbers
             .iter()
-            .map(|&z| am1(z).ok_or_else(|| Error::MissingParameters(format!("AM1: element {} is not supported", element::element(z).symbol))))
+            .map(|&z| {
+                am1(z).ok_or_else(|| {
+                    Error::MissingParameters(format!(
+                        "AM1: element {} is not supported",
+                        element::element(z).symbol
+                    ))
+                })
+            })
             .collect::<Result<Vec<_>>>()?;
         let mut offset = Vec::with_capacity(elements.len());
         let mut norb = 0;
@@ -71,10 +81,14 @@ impl Hamiltonian {
         }
         let nel = elements.iter().map(|e| e.core as i64).sum::<i64>() - charge as i64;
         if nel < 0 || nel > 2 * norb as i64 {
-            return Err(Error::InvalidArgument(format!("AM1: charge {charge} is impossible for this molecule")));
+            return Err(Error::InvalidArgument(format!(
+                "AM1: charge {charge} is impossible for this molecule"
+            )));
         }
         if nel % 2 != 0 {
-            return Err(Error::InvalidArgument(format!("AM1: odd number of electrons ({nel}) with charge {charge}; only closed shells are supported")));
+            return Err(Error::InvalidArgument(format!(
+                "AM1: odd number of electrons ({nel}) with charge {charge}; only closed shells are supported"
+            )));
         }
         let mut kinds: Vec<&'static Element> = Vec::new();
         let kind = elements
@@ -93,10 +107,15 @@ impl Hamiltonian {
             norb,
             nocc: nel as usize / 2,
             multipoles: kinds.iter().map(|e| Multipoles::new(e)).collect(),
-            overlaps: kinds.iter().flat_map(|a| kinds.iter().map(move |b| Overlaps::new(a, b))).collect(),
+            overlaps: kinds
+                .iter()
+                .flat_map(|a| kinds.iter().map(move |b| Overlaps::new(a, b)))
+                .collect(),
             nkind: kinds.len(),
             kind,
-            pairs: (0..n).flat_map(|i| (i + 1..n).map(move |j| (i, j))).collect(),
+            pairs: (0..n)
+                .flat_map(|i| (i + 1..n).map(move |j| (i, j)))
+                .collect(),
             elements,
         })
     }
@@ -108,7 +127,14 @@ impl Hamiltonian {
 
     fn pair<T: Real>(&self, i: usize, j: usize, v: [T; 3]) -> PairTerms<T> {
         let (a, b) = (self.kind[i], self.kind[j]);
-        pair_terms(self.elements[i], self.elements[j], &self.multipoles[a], &self.multipoles[b], &self.overlaps[a * self.nkind + b], v)
+        pair_terms(
+            self.elements[i],
+            self.elements[j],
+            &self.multipoles[a],
+            &self.multipoles[b],
+            &self.overlaps[a * self.nkind + b],
+            v,
+        )
     }
 
     /// Density of neutral atoms scaled to the number of electrons.
@@ -136,7 +162,9 @@ impl Hamiltonian {
             f[(o, o)] += ppp * (e.gsp - 0.5 * e.hsp);
             for k in 1..4 {
                 let q = p[(o + k, o + k)];
-                f[(o + k, o + k)] += pss * (e.gsp - 0.5 * e.hsp) + 0.5 * q * e.gpp + (ppp - q) * (1.25 * e.gp2 - 0.25 * e.gpp);
+                f[(o + k, o + k)] += pss * (e.gsp - 0.5 * e.hsp)
+                    + 0.5 * q * e.gpp
+                    + (ppp - q) * (1.25 * e.gp2 - 0.25 * e.gpp);
                 let sp = p[(o, o + k)] * (1.5 * e.hsp - 0.5 * e.gsp);
                 f[(o, o + k)] += sp;
                 f[(o + k, o)] += sp;
@@ -225,32 +253,66 @@ impl Hamiltonian {
     }
 
     /// Solves the SCF equations at `pos` (flat, Å), starting from `guess`.
-    pub fn solve(&self, pos: &[f64], guess: Option<&DMatrix<f64>>, opts: &ScfOptions) -> Result<Solution> {
-        let terms: Vec<PairTerms<f64>> =
-            self.pairs.par_iter().with_min_len(32).map(|&(i, j)| self.pair(i, j, std::array::from_fn(|k| pos[3 * j + k] - pos[3 * i + k]))).collect();
+    pub fn solve(
+        &self,
+        pos: &[f64],
+        guess: Option<&DMatrix<f64>>,
+        opts: &ScfOptions,
+    ) -> Result<Solution> {
+        let terms: Vec<PairTerms<f64>> = self
+            .pairs
+            .par_iter()
+            .with_min_len(32)
+            .map(|&(i, j)| {
+                self.pair(
+                    i,
+                    j,
+                    std::array::from_fn(|k| pos[3 * j + k] - pos[3 * i + k]),
+                )
+            })
+            .collect();
         let (h, core) = self.core_hamiltonian(&terms);
         if !core.is_finite() {
-            return Err(Error::InvalidArgument("AM1: coinciding atoms or invalid coordinates".into()));
+            return Err(Error::InvalidArgument(
+                "AM1: coinciding atoms or invalid coordinates".into(),
+            ));
         }
         let mut iterations = 0;
-        let starts = guess.into_iter().map(|g| (g.clone(), 0.0)).chain(LEVEL_SHIFTS.iter().map(|&s| (self.atomic_density(), s)));
+        let starts = guess
+            .into_iter()
+            .map(|g| (g.clone(), 0.0))
+            .chain(LEVEL_SHIFTS.iter().map(|&s| (self.atomic_density(), s)));
         for (p, shift) in starts {
             if let Some(mut s) = self.attempt(&terms, &h, p, shift, opts, &mut iterations) {
                 s.core = core;
                 return Ok(s);
             }
         }
-        Err(Error::ForceField(format!("AM1: SCF not converged after {iterations} iterations")))
+        Err(Error::ForceField(format!(
+            "AM1: SCF not converged after {iterations} iterations"
+        )))
     }
 
-    fn attempt(&self, terms: &[PairTerms<f64>], h: &DMatrix<f64>, mut p: DMatrix<f64>, shift: f64, opts: &ScfOptions, iterations: &mut usize) -> Option<Solution> {
+    fn attempt(
+        &self,
+        terms: &[PairTerms<f64>],
+        h: &DMatrix<f64>,
+        mut p: DMatrix<f64>,
+        shift: f64,
+        opts: &ScfOptions,
+        iterations: &mut usize,
+    ) -> Option<Solution> {
         let mut diis = Diis::default();
         for _ in 0..opts.max_iters {
             *iterations += 1;
             let mut f = h.clone();
             self.one_center(&p, &mut f);
             self.two_center(terms, &p, &mut f);
-            let electronic = 0.5 * p.iter().zip(h.iter().zip(f.iter())).map(|(p, (h, f))| p * (h + f)).sum::<f64>();
+            let electronic = 0.5
+                * p.iter()
+                    .zip(h.iter().zip(f.iter()))
+                    .map(|(p, (h, f))| p * (h + f))
+                    .sum::<f64>();
             let fp = &f * &p;
             let err = &fp - fp.transpose();
             let e = err.amax();
@@ -260,9 +322,16 @@ impl Hamiltonian {
             // The first density need not be idempotent, so the commutator
             // only counts once the density comes from a diagonalization.
             if e < opts.tolerance && !diis.is_empty() {
-                let mut orbital_energies: Vec<f64> = f.symmetric_eigenvalues().iter().copied().collect();
+                let mut orbital_energies: Vec<f64> =
+                    f.symmetric_eigenvalues().iter().copied().collect();
                 orbital_energies.sort_by(f64::total_cmp);
-                return Some(Solution { density: p, orbital_energies, electronic, core: 0.0, iterations: *iterations });
+                return Some(Solution {
+                    density: p,
+                    orbital_energies,
+                    electronic,
+                    core: 0.0,
+                    iterations: *iterations,
+                });
             }
             let mut fx = diis.extrapolate(f, err);
             if shift > 0.0 && e > 1e-3 {
@@ -293,7 +362,11 @@ impl Hamiltonian {
             .par_iter()
             .with_min_len(16)
             .map(|&(i, j)| {
-                let t = self.pair(i, j, std::array::from_fn(|k| Dual::var(pos[3 * j + k] - pos[3 * i + k], k)));
+                let t = self.pair(
+                    i,
+                    j,
+                    std::array::from_fn(|k| Dual::var(pos[3 * j + k] - pos[3 * i + k], k)),
+                );
                 self.pair_energy(i, j, &t, p).d
             })
             .collect();
@@ -332,7 +405,8 @@ impl Hamiltonian {
             for n in 0..ni {
                 for l in 0..nj {
                     for s in 0..nj {
-                        c[pair(m, n)][pair(l, s)] -= 0.5 * p[(oi + m, oj + l)] * p[(oi + n, oj + s)];
+                        c[pair(m, n)][pair(l, s)] -=
+                            0.5 * p[(oi + m, oj + l)] * p[(oi + n, oj + s)];
                     }
                 }
             }
@@ -347,7 +421,11 @@ impl Hamiltonian {
 
     /// Net atomic charges `Z - Σ P_μμ` (e).
     pub fn charges(&self, p: &DMatrix<f64>) -> Vec<f64> {
-        self.elements.iter().zip(&self.offset).map(|(e, &o)| e.core - (0..e.norb).map(|k| p[(o + k, o + k)]).sum::<f64>()).collect()
+        self.elements
+            .iter()
+            .zip(&self.offset)
+            .map(|(e, &o)| e.core - (0..e.norb).map(|k| p[(o + k, o + k)]).sum::<f64>())
+            .collect()
     }
 
     /// Dipole moment (e·Å) relative to `origin`: point charges and the

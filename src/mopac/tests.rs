@@ -28,7 +28,13 @@ fn mixed() -> Molecule {
 #[test]
 fn gradient_matches_finite_differences() {
     let m = mixed();
-    let b = Am1Builder { scf: ScfOptions { tolerance: 1e-10, ..Default::default() }, ..Default::default() };
+    let b = Am1Builder {
+        scf: ScfOptions {
+            tolerance: 1e-10,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
     let g = single_point(&m, &b).unwrap().gradient.concat();
     let pos = m.flat_coords();
     let h = 1e-4;
@@ -50,7 +56,13 @@ fn rotation_and_order_invariance() {
     let m = mixed();
     let e = single_point(&m, &Am1Builder::default()).unwrap();
     // rotated by 90 degrees (axes permuted) and with reversed atoms
-    let atoms: Vec<(u8, [f64; 3])> = m.atoms().iter().zip(&m.coords).rev().map(|(a, p)| (a.atomic_num, [p[1], p[2], p[0]])).collect();
+    let atoms: Vec<(u8, [f64; 3])> = m
+        .atoms()
+        .iter()
+        .zip(&m.coords)
+        .rev()
+        .map(|(a, p)| (a.atomic_num, [p[1], p[2], p[0]]))
+        .collect();
     let r = single_point(&molecule(&atoms), &Am1Builder::default()).unwrap();
     assert!((e.heat_of_formation - r.heat_of_formation).abs() < 1e-7);
     for (a, b) in e.charges.iter().zip(r.charges.iter().rev()) {
@@ -90,9 +102,24 @@ fn builder_supports_constraints_and_fixed_atoms() {
     let pos = m.flat_coords();
     let mut g = vec![0.0; 9];
     let e = ff.energy_grad(&pos, &mut g);
-    assert!((e - single_point(&m, &Am1Builder::default()).unwrap().heat_of_formation).abs() < 1e-7);
-    let c = Constraint::Distance { i: 0, j: 1, min: 1.1, max: 1.1, k: 1e5 };
-    let opts = calc::OptimizeOptions { minimize: MinimizeOptions::mopac(), constraints: vec![c] };
+    assert!(
+        (e - single_point(&m, &Am1Builder::default())
+            .unwrap()
+            .heat_of_formation)
+            .abs()
+            < 1e-7
+    );
+    let c = Constraint::Distance {
+        i: 0,
+        j: 1,
+        min: 1.1,
+        max: 1.1,
+        k: 1e5,
+    };
+    let opts = calc::OptimizeOptions {
+        minimize: MinimizeOptions::mopac(),
+        constraints: vec![c],
+    };
     let r = calc::optimize::optimize(&m, &Am1Builder::default(), &opts).unwrap();
     assert!((crate::core::geometry::dist(r.coords[0], r.coords[1]) - 1.1).abs() < 1e-2);
 }
@@ -100,11 +127,23 @@ fn builder_supports_constraints_and_fixed_atoms() {
 #[test]
 fn invalid_input() {
     let b = Am1Builder::default();
-    assert!(matches!(single_point(&molecule(&[(26, [0.0; 3])]), &b), Err(Error::MissingParameters(_))));
+    assert!(matches!(
+        single_point(&molecule(&[(26, [0.0; 3])]), &b),
+        Err(Error::MissingParameters(_))
+    ));
     // odd number of electrons
     let oh = molecule(&[(8, [0.0; 3]), (1, [0.96, 0.0, 0.0])]);
     assert!(single_point(&oh, &b).is_err());
-    assert!(single_point(&oh, &Am1Builder { charge: Some(-1), ..b.clone() }).is_ok());
+    assert!(
+        single_point(
+            &oh,
+            &Am1Builder {
+                charge: Some(-1),
+                ..b.clone()
+            }
+        )
+        .is_ok()
+    );
     assert!(single_point(&molecule(&[(1, [0.0; 3]), (1, [0.0; 3])]), &b).is_err());
     let mut implicit = molecule(&[(6, [0.0; 3])]);
     implicit.atom_mut(0).implicit_hs = 4;

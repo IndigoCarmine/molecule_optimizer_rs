@@ -20,7 +20,10 @@ use std::sync::LazyLock;
 /// (atom type, bond type, atom type) -> correction of the first atom
 static TABLE: LazyLock<HashMap<(u8, u8, u8), f64>> = LazyLock::new(|| {
     let mut t = HashMap::new();
-    for l in include_str!("../data/mopac/bcc.tsv").lines().filter(|l| !l.starts_with('#')) {
+    for l in include_str!("../data/mopac/bcc.tsv")
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+    {
         let f: Vec<&str> = l.split('\t').collect();
         let n = |k: usize| f[k].parse::<u8>().expect("bcc.tsv");
         t.insert((n(0), n(1), n(2)), f[3].parse().expect("bcc.tsv"));
@@ -55,10 +58,16 @@ const DELOCALIZED: u8 = 9;
 pub fn am1_bcc_charges(mol: &Molecule, builder: &Am1Builder) -> Result<Vec<f64>> {
     // fails early if a correction is missing
     let bcc = bond_charge_corrections(mol)?;
-    let opts = OptimizeOptions { minimize: MinimizeOptions::mopac(), ..Default::default() };
+    let opts = OptimizeOptions {
+        minimize: MinimizeOptions::mopac(),
+        ..Default::default()
+    };
     let r = calc::optimize::optimize(mol, builder, &opts)?;
     if r.status != MinimizeStatus::Converged {
-        return Err(Error::InvalidArgument(format!("AM1 optimization did not converge: {:?}", r.status)));
+        return Err(Error::InvalidArgument(format!(
+            "AM1 optimization did not converge: {:?}",
+            r.status
+        )));
     }
     let mut m = mol.clone();
     m.coords = r.coords;
@@ -114,7 +123,10 @@ fn equivalence_classes(mol: &Molecule) -> Vec<usize> {
         let mut sorted: Vec<_> = keys.iter().collect();
         sorted.sort_unstable();
         sorted.dedup();
-        class = keys.iter().map(|k| sorted.binary_search(&k).expect("own key")).collect();
+        class = keys
+            .iter()
+            .map(|k| sorted.binary_search(&k).expect("own key"))
+            .collect();
         if sorted.len() == num {
             return class;
         }
@@ -136,7 +148,9 @@ struct Typing {
 impl Typing {
     fn new(mol: &Molecule) -> Result<Typing> {
         if mol.has_hidden_hydrogens() {
-            return Err(Error::InvalidArgument("AM1-BCC needs all hydrogens as explicit atoms".into()));
+            return Err(Error::InvalidArgument(
+                "AM1-BCC needs all hydrogens as explicit atoms".into(),
+            ));
         }
         let mol = kekulized_copy(mol)?;
         let n = mol.num_atoms();
@@ -169,7 +183,10 @@ impl Typing {
     /// given elements.
     fn double_to(&self, i: usize, z: &[u8]) -> Option<usize> {
         self.mol.atom_bonds(i).iter().find_map(|&(j, b)| {
-            (self.mol.bond(b).order == BondOrder::Double && !self.aromatic_bond[b] && z.contains(&self.z(j))).then_some(j)
+            (self.mol.bond(b).order == BondOrder::Double
+                && !self.aromatic_bond[b]
+                && z.contains(&self.z(j)))
+            .then_some(j)
         })
     }
 
@@ -177,12 +194,25 @@ impl Typing {
     fn perceive_aromaticity(&mut self) {
         // sp2 atoms that contribute one electron
         let one = |t: &Typing, i: usize| {
-            matches!((t.z(i), t.x(i), t.charge(i)), (6, 3, _) | (7 | 15, 2, _) | (7 | 15, 3, 1) | (8 | 16, 2, 1))
+            matches!(
+                (t.z(i), t.x(i), t.charge(i)),
+                (6, 3, _) | (7 | 15, 2, _) | (7 | 15, 3, 1) | (8 | 16, 2, 1)
+            )
         };
         // atoms that contribute a lone pair
-        let pair = |t: &Typing, i: usize| matches!((t.z(i), t.x(i), t.charge(i)), (6 | 7, 2, -1) | (8 | 16, 2, 0) | (7 | 15, 3, 0));
-        let rings: Vec<(Vec<usize>, Vec<usize>)> =
-            self.rings.atom_rings.iter().cloned().zip(self.rings.bond_rings.iter().cloned()).collect();
+        let pair = |t: &Typing, i: usize| {
+            matches!(
+                (t.z(i), t.x(i), t.charge(i)),
+                (6 | 7, 2, -1) | (8 | 16, 2, 0) | (7 | 15, 3, 0)
+            )
+        };
+        let rings: Vec<(Vec<usize>, Vec<usize>)> = self
+            .rings
+            .atom_rings
+            .iter()
+            .cloned()
+            .zip(self.rings.bond_rings.iter().cloned())
+            .collect();
         let double = |t: &Typing, b: usize| t.mol.bond(b).order == BondOrder::Double;
         // atoms of aromatic rings of six and seven atoms
         let mut ar6 = vec![false; self.mol.num_atoms()];
@@ -216,7 +246,10 @@ impl Typing {
         for (atoms, bonds) in rings.iter().filter(|(a, _)| a.len() == 7) {
             // tropylium
             let cation = |&i: &usize| self.z(i) == 6 && self.charge(i) == 1;
-            if atoms.iter().any(cation) && atoms.iter().all(|&i| one(self, i)) && bonds.iter().filter(|&&b| double(self, b)).count() == 3 {
+            if atoms.iter().any(cation)
+                && atoms.iter().all(|&i| one(self, i))
+                && bonds.iter().filter(|&&b| double(self, b)).count() == 3
+            {
                 atoms.iter().for_each(|&i| ar6[i] = true);
                 self.set_aromatic(atoms, bonds);
             }
@@ -249,16 +282,33 @@ impl Typing {
             (6, 4) => 11,
             (6, 1 | 2) => 15,
             (6, 3) if self.aromatic[i] => {
-                let lone_pair = |&(j, b): &(usize, usize)| self.aromatic_bond[b] && matches!(self.z(j), 7 | 8) && self.x(j) == 2;
-                if self.mol.atom_bonds(i).iter().any(lone_pair) { 17 } else { 16 }
+                let lone_pair = |&(j, b): &(usize, usize)| {
+                    self.aromatic_bond[b] && matches!(self.z(j), 7 | 8) && self.x(j) == 2
+                };
+                if self.mol.atom_bonds(i).iter().any(lone_pair) {
+                    17
+                } else {
+                    16
+                }
             }
             (6, 3) if self.double_to(i, &[6]).is_some() => 12,
             (6, 3) if self.double_to(i, &[7, 15]).is_some() => 13,
             (6, 3) if self.double_to(i, &[8, 16]).is_some() => 14,
-            (7, 3) if self.ar5[i] || charge == 1 || self.is_nitro(i) || self.is_amidinium_n(i) => 23,
+            (7, 3) if self.ar5[i] || charge == 1 || self.is_nitro(i) || self.is_amidinium_n(i) => {
+                23
+            }
             (7, 2 | 3) if (x == 3 || charge == -1) && !self.ar5[i] => {
-                let acyl = |j: usize| self.z(j) == 6 && self.x(j) == 3 && !self.aromatic[j] && self.double_to(j, &[8, 16]).is_some();
-                if self.mol.neighbors(i).any(acyl) { 22 } else { 21 }
+                let acyl = |j: usize| {
+                    self.z(j) == 6
+                        && self.x(j) == 3
+                        && !self.aromatic[j]
+                        && self.double_to(j, &[8, 16]).is_some()
+                };
+                if self.mol.neighbors(i).any(acyl) {
+                    22
+                } else {
+                    21
+                }
             }
             (7, 4) => 21,
             (7, 1) => 25,
@@ -276,7 +326,12 @@ impl Typing {
             (35, 1) => 73,
             (53, 1) => 74,
             (1, 1) => 91,
-            _ => return Err(self.missing(format!("atom {i} ({}, {x} neighbors)", self.mol.atom(i).symbol()))),
+            _ => {
+                return Err(self.missing(format!(
+                    "atom {i} ({}, {x} neighbors)",
+                    self.mol.atom(i).symbol()
+                )));
+            }
         };
         Ok(t)
     }
@@ -293,17 +348,25 @@ impl Typing {
     /// N bound to C=N+ (amidinium, guanidinium)
     fn is_amidinium_n(&self, i: usize) -> bool {
         self.mol.neighbors(i).any(|c| {
-            self.z(c) == 6 && self.x(c) == 3 && self.double_to(c, &[7]).is_some_and(|n| self.charge(n) == 1 && self.x(n) == 3)
+            self.z(c) == 6
+                && self.x(c) == 3
+                && self
+                    .double_to(c, &[7])
+                    .is_some_and(|n| self.charge(n) == 1 && self.x(n) == 3)
         })
     }
 
     fn terminal_chalcogens(&self, i: usize) -> usize {
-        self.mol.neighbors(i).filter(|&j| matches!(self.z(j), 8 | 16) && self.x(j) == 1).count()
+        self.mol
+            .neighbors(i)
+            .filter(|&j| matches!(self.z(j), 8 | 16) && self.x(j) == 1)
+            .count()
     }
 
     /// Bond of a terminal O or S (`o`) to `i`.
     fn terminal_bond(&self, i: usize, o: usize, order: BondOrder) -> u8 {
-        let anion = |j: usize| matches!(self.z(j), 8 | 16) && self.x(j) == 1 && self.charge(j) == -1;
+        let anion =
+            |j: usize| matches!(self.z(j), 8 | 16) && self.x(j) == 1 && self.charge(j) == -1;
         match self.z(i) {
             7 if self.is_nitro(i) => DELOCALIZED,
             7 if self.charge(o) == -1 => DATIVE,
@@ -311,7 +374,11 @@ impl Typing {
             // charge-separated forms like S+-O- count as double bonds
             15 | 16 => {
                 let anions = self.mol.neighbors(i).filter(|&j| anion(j)).count() as i32;
-                if anions > self.charge(i) as i32 { DELOCALIZED } else { DOUBLE }
+                if anions > self.charge(i) as i32 {
+                    DELOCALIZED
+                } else {
+                    DOUBLE
+                }
             }
             _ if order == BondOrder::Double => DOUBLE,
             _ => SINGLE,
@@ -342,10 +409,21 @@ impl Typing {
         } else if kind == DOUBLE && c == 14 && a == 31 {
             a = self.carbonyl_o(j);
         }
-        let get = |a, k, c| TABLE.get(&(a, k, c)).copied().or_else(|| TABLE.get(&(c, k, a)).map(|v| -v));
+        let get = |a, k, c| {
+            TABLE
+                .get(&(a, k, c))
+                .copied()
+                .or_else(|| TABLE.get(&(c, k, a)).map(|v| -v))
+        };
         get(a, kind, c)
             // both aromatic bond types have the same corrections
-            .or_else(|| if kind == AROMATIC { get(a, AROMATIC + 1, c) } else { None })
+            .or_else(|| {
+                if kind == AROMATIC {
+                    get(a, AROMATIC + 1, c)
+                } else {
+                    None
+                }
+            })
             .or_else(|| (a == c).then_some(0.0))
             .ok_or_else(|| self.missing(format!("the bond {i}-{j} ({a:02}{kind:02}{c:02})")))
     }
@@ -353,7 +431,10 @@ impl Typing {
     /// Type of the O in C=O: lactone or lactam, ester or acid, other.
     fn carbonyl_o(&self, c: usize) -> u8 {
         let bonds = self.mol.atom_bonds(c);
-        if bonds.iter().any(|&(j, b)| self.rings.is_bond_in_ring(b) && matches!(self.z(j), 7 | 8)) {
+        if bonds
+            .iter()
+            .any(|&(j, b)| self.rings.is_bond_in_ring(b) && matches!(self.z(j), 7 | 8))
+        {
             33
         } else if bonds.iter().any(|&(j, _)| self.z(j) == 8 && self.x(j) == 2) {
             32

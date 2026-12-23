@@ -105,6 +105,12 @@ pub trait Contrib: Send + Sync {
     /// [`utils::shrink_vec`]). [`ContribForceField::add_contrib`] calls it.
     /// Default: nothing.
     fn shrink_to_fit(&mut self) {}
+    /// Largest distance (in coordinate units, Å) any single point may move
+    /// in one minimizer step for this term to stay meaningful, or `None`
+    /// (default) for no limit. See [`ForceField::max_point_step`].
+    fn max_point_step(&self) -> Option<f64> {
+        None
+    }
 }
 
 /// Terms of one type evaluated as one contrib, without dynamic dispatch or
@@ -197,6 +203,11 @@ pub trait ForceField: Send + Sync {
     fn energy(&self, pos: &[f64]) -> f64;
     /// Computes the gradient into `grad` (overwritten) and returns the energy.
     fn energy_grad(&self, pos: &[f64], grad: &mut [f64]) -> f64;
+    /// Computes the same gradient as [`Self::energy_grad`] without requesting
+    /// the energy. The default delegates to the combined evaluation.
+    fn gradient(&self, pos: &[f64], grad: &mut [f64]) {
+        self.energy_grad(pos, grad);
+    }
     /// Energy split by term category.
     fn energy_breakdown(&self, pos: &[f64]) -> Vec<(String, f64)> {
         vec![("Total".to_string(), self.energy(pos))]
@@ -208,6 +219,25 @@ pub trait ForceField: Send + Sync {
     /// Called by the minimizers after each accepted step (e.g. to update
     /// neighbor lists). Default: nothing.
     fn on_accepted_step(&self, _pos: &[f64]) {}
+    /// Largest distance any single point may move in one BFGS / L-BFGS line
+    /// search (the trial step is scaled down to it, like ASE's `maxstep`),
+    /// or `None` (default) for RDKit's behavior (only the overall step
+    /// length is capped, very loosely). Potentials without a short-range
+    /// repulsion, such as MACE, set it: one long step can otherwise put
+    /// atoms on top of each other, where such a model reports an
+    /// unphysically low energy that the line search accepts.
+    fn max_point_step(&self) -> Option<f64> {
+        None
+    }
+}
+
+/// The tighter of two [`ForceField::max_point_step`] limits.
+pub fn min_point_step(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (x, None) => x,
+        (None, y) => y,
+    }
 }
 
 impl<T: ForceField + ?Sized> ForceField for Box<T> {
@@ -223,6 +253,9 @@ impl<T: ForceField + ?Sized> ForceField for Box<T> {
     fn energy_grad(&self, pos: &[f64], grad: &mut [f64]) -> f64 {
         (**self).energy_grad(pos, grad)
     }
+    fn gradient(&self, pos: &[f64], grad: &mut [f64]) {
+        (**self).gradient(pos, grad);
+    }
     fn energy_breakdown(&self, pos: &[f64]) -> Vec<(String, f64)> {
         (**self).energy_breakdown(pos)
     }
@@ -231,6 +264,9 @@ impl<T: ForceField + ?Sized> ForceField for Box<T> {
     }
     fn on_accepted_step(&self, pos: &[f64]) {
         (**self).on_accepted_step(pos)
+    }
+    fn max_point_step(&self) -> Option<f64> {
+        (**self).max_point_step()
     }
 }
 
@@ -247,6 +283,9 @@ impl<T: ForceField + ?Sized> ForceField for Arc<T> {
     fn energy_grad(&self, pos: &[f64], grad: &mut [f64]) -> f64 {
         (**self).energy_grad(pos, grad)
     }
+    fn gradient(&self, pos: &[f64], grad: &mut [f64]) {
+        (**self).gradient(pos, grad);
+    }
     fn energy_breakdown(&self, pos: &[f64]) -> Vec<(String, f64)> {
         (**self).energy_breakdown(pos)
     }
@@ -255,6 +294,9 @@ impl<T: ForceField + ?Sized> ForceField for Arc<T> {
     }
     fn on_accepted_step(&self, pos: &[f64]) {
         (**self).on_accepted_step(pos)
+    }
+    fn max_point_step(&self) -> Option<f64> {
+        (**self).max_point_step()
     }
 }
 
@@ -302,15 +344,33 @@ type Combine<'a, T> = dyn Fn(T, T, &mut [f64], &[f64]) -> T + Sync + 'a;
 /// tree depend on the thread count or on scheduling, so the floating-point
 /// sums are the same on every run. Chunk `c` gets `bufs[c·len..(c+1)·len]`
 /// (see [`par_tree_chunks`]); the root result is in the first buffer.
-fn par_tree<T: Send>(total: usize, len: usize, bufs: &mut [f64], leaf: &Leaf<'_, T>, combine: &Combine<'_, T>) -> T {
+fn par_tree<T: Send>(
+    total: usize,
+    len: usize,
+    bufs: &mut [f64],
+    leaf: &Leaf<'_, T>,
+    combine: &Combine<'_, T>,
+) -> T {
     #[allow(clippy::too_many_arguments)]
-    fn rec<T: Send>(lo: usize, hi: usize, chunk: usize, total: usize, len: usize, bufs: &mut [f64], leaf: &Leaf<'_, T>, combine: &Combine<'_, T>) -> T {
+    fn rec<T: Send>(
+        lo: usize,
+        hi: usize,
+        chunk: usize,
+        total: usize,
+        len: usize,
+        bufs: &mut [f64],
+        leaf: &Leaf<'_, T>,
+        combine: &Combine<'_, T>,
+    ) -> T {
         if hi - lo == 1 {
             return leaf(lo * chunk..total.min(hi * chunk), &mut bufs[..len]);
         }
         let mid = lo + (hi - lo) / 2;
         let (l, r) = bufs.split_at_mut((mid - lo) * len);
-        let (a, b) = rayon::join(|| rec(lo, mid, chunk, total, len, &mut *l, leaf, combine), || rec(mid, hi, chunk, total, len, &mut *r, leaf, combine));
+        let (a, b) = rayon::join(
+            || rec(lo, mid, chunk, total, len, &mut *l, leaf, combine),
+            || rec(mid, hi, chunk, total, len, &mut *r, leaf, combine),
+        );
         combine(a, b, &mut l[..len], &r[..len])
     }
     let (chunk, n) = par_tree_chunks(total);
@@ -333,7 +393,12 @@ impl GradBufs {
     /// Runs `f` with a buffer set of at least `n` values (contents
     /// unspecified).
     fn with<R>(&self, n: usize, f: impl FnOnce(&mut [f64]) -> R) -> R {
-        let mut v = self.0.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default();
+        let mut v = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+            .unwrap_or_default();
         if v.len() < n {
             v.resize(n, 0.0);
         }
@@ -506,15 +571,23 @@ impl ForceField for ContribForceField {
     fn energy_breakdown(&self, pos: &[f64]) -> Vec<(String, f64)> {
         let mut out: Vec<(String, f64)> = Vec::new();
         for c in &self.contribs {
-            c.energy_terms(pos, &mut |label, e| match out.iter_mut().find(|(k, _)| k == label) {
-                Some((_, v)) => *v += e,
-                None => out.push((label.to_string(), e)),
-            });
+            c.energy_terms(
+                pos,
+                &mut |label, e| match out.iter_mut().find(|(k, _)| k == label) {
+                    Some((_, v)) => *v += e,
+                    None => out.push((label.to_string(), e)),
+                },
+            );
         }
         out
     }
     fn fixed_points(&self) -> &[usize] {
         &self.fixed
+    }
+    fn max_point_step(&self) -> Option<f64> {
+        self.contribs
+            .iter()
+            .fold(None, |acc, c| min_point_step(acc, c.max_point_step()))
     }
 }
 

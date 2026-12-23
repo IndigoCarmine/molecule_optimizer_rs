@@ -134,7 +134,8 @@ fn type_element(name: &str) -> Option<u8> {
 impl GaffParams {
     /// The (lazily parsed) table of `variant`.
     pub fn get(variant: GaffVariant) -> &'static GaffParams {
-        static TABLES: [OnceLock<GaffParams>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+        static TABLES: [OnceLock<GaffParams>; 3] =
+            [OnceLock::new(), OnceLock::new(), OnceLock::new()];
         TABLES[variant as usize].get_or_init(|| GaffParams::parse(variant, variant.text()))
     }
 
@@ -167,10 +168,17 @@ impl GaffParams {
         };
         // type names are two characters wide, separated by '-'
         fn name_at(line: &str, k: usize) -> &str {
-            line.get(3 * k..(3 * k + 2).min(line.len())).unwrap_or("").trim()
+            line.get(3 * k..(3 * k + 2).min(line.len()))
+                .unwrap_or("")
+                .trim()
         }
         fn nums(line: &str, from: usize, n: usize) -> Option<Vec<f64>> {
-            let v: Vec<f64> = line.get(from..)?.split_whitespace().take(n).map_while(|t| t.parse().ok()).collect();
+            let v: Vec<f64> = line
+                .get(from..)?
+                .split_whitespace()
+                .take(n)
+                .map_while(|t| t.parse().ok())
+                .collect();
             (v.len() == n).then_some(v)
         }
         let mut lines = text.lines().skip(1);
@@ -181,13 +189,21 @@ impl GaffParams {
                 break;
             }
             let mut it = l.split_whitespace();
-            let (Some(name), Some(mass)) = (it.next(), it.next().and_then(|m| m.parse::<f64>().ok())) else { continue };
+            let (Some(name), Some(mass)) =
+                (it.next(), it.next().and_then(|m| m.parse::<f64>().ok()))
+            else {
+                continue;
+            };
             let _polarizability = it.next();
             let description = it.collect::<Vec<_>>().join(" ");
             let id = p.intern(name);
             if !p.is_atom_type[id as usize] {
                 p.is_atom_type[id as usize] = true;
-                p.atom_types.push(AtomTypeInfo { name: name.to_string(), mass, description });
+                p.atom_types.push(AtomTypeInfo {
+                    name: name.to_string(),
+                    mass,
+                    description,
+                });
             }
         }
         // list of hydrophilic types
@@ -199,7 +215,9 @@ impl GaffParams {
             }
             let Some(v) = nums(l, 5, 2) else { continue };
             let (a, b) = (p.intern(name_at(l, 0)), p.intern(name_at(l, 1)));
-            p.bonds.entry((a.min(b), a.max(b))).or_insert(BondParam { k: v[0], r0: v[1] });
+            p.bonds
+                .entry((a.min(b), a.max(b)))
+                .or_insert(BondParam { k: v[0], r0: v[1] });
         }
         // angles
         for l in lines.by_ref() {
@@ -207,8 +225,17 @@ impl GaffParams {
                 break;
             }
             let Some(v) = nums(l, 8, 2) else { continue };
-            let (a, b, c) = (p.intern(name_at(l, 0)), p.intern(name_at(l, 1)), p.intern(name_at(l, 2)));
-            p.angles.entry((a.min(c), b, a.max(c))).or_insert(AngleParam { k: v[0], theta0: v[1] });
+            let (a, b, c) = (
+                p.intern(name_at(l, 0)),
+                p.intern(name_at(l, 1)),
+                p.intern(name_at(l, 2)),
+            );
+            p.angles
+                .entry((a.min(c), b, a.max(c)))
+                .or_insert(AngleParam {
+                    k: v[0],
+                    theta0: v[1],
+                });
         }
         // torsions
         let mut last: Option<([u16; 4], bool)> = None;
@@ -229,7 +256,11 @@ impl GaffParams {
             }
             if !skip {
                 let div = if v[0] > 0.0 { v[0] } else { 1.0 };
-                let term = TorsionTerm { k: v[1] / div, phase: v[2], n: v[3].abs().round() as u32 };
+                let term = TorsionTerm {
+                    k: v[1] / div,
+                    phase: v[2],
+                    n: v[3].abs().round() as u32,
+                };
                 p.torsions.get_mut(&key).expect("torsion block").push(term);
             }
             last = Some((key, v[3] < 0.0));
@@ -241,7 +272,14 @@ impl GaffParams {
             }
             let Some(v) = nums(l, 11, 3) else { continue };
             let key = [0, 1, 2, 3].map(|k| p.intern(name_at(l, k)));
-            p.impropers.push((key, TorsionTerm { k: v[0], phase: v[1], n: v[2].abs().round() as u32 }));
+            p.impropers.push((
+                key,
+                TorsionTerm {
+                    k: v[0],
+                    phase: v[1],
+                    n: v[2].abs().round() as u32,
+                },
+            ));
         }
         // van der Waals: the block after the "MOD4 RE" line
         for l in lines.by_ref() {
@@ -255,7 +293,10 @@ impl GaffParams {
             }
             let mut it = l.split_whitespace();
             let Some(name) = it.next() else { continue };
-            let (Some(r), Some(e)) = (it.next().and_then(|t| t.parse().ok()), it.next().and_then(|t| t.parse().ok())) else {
+            let (Some(r), Some(e)) = (
+                it.next().and_then(|t| t.parse().ok()),
+                it.next().and_then(|t| t.parse().ok()),
+            ) else {
                 continue;
             };
             let id = p.intern(name);
@@ -273,9 +314,13 @@ impl GaffParams {
             if ap.k <= 0.0 {
                 continue;
             }
-            let (Some(b1), Some(b2)) = (self.bond(a, b), self.bond(b, c)) else { continue };
+            let (Some(b1), Some(b2)) = (self.bond(a, b), self.bond(b, c)) else {
+                continue;
+            };
             let el = |t: u16| type_element(&self.names[t as usize]);
-            let (Some(za), Some(zb), Some(zc)) = (el(a), el(b), el(c)) else { continue };
+            let (Some(za), Some(zb), Some(zc)) = (el(a), el(b), el(c)) else {
+                continue;
+            };
             if let Some(k) = estimate::angle_force_constant(za, zb, zc, b1.r0, b2.r0, ap.theta0) {
                 ratios.push(ap.k / k);
             }
@@ -293,13 +338,19 @@ impl GaffParams {
     }
     /// Whether `name` is an atom type of this file.
     pub fn has_type(&self, name: &str) -> bool {
-        self.ids.get(name).is_some_and(|&i| self.is_atom_type[i as usize])
+        self.ids
+            .get(name)
+            .is_some_and(|&i| self.is_atom_type[i as usize])
     }
     pub(crate) fn id(&self, name: &str) -> Option<u16> {
         self.ids.get(name).copied()
     }
     pub(crate) fn name(&self, id: u16) -> &str {
-        if id == WILD { "X" } else { &self.names[id as usize] }
+        if id == WILD {
+            "X"
+        } else {
+            &self.names[id as usize]
+        }
     }
     pub(crate) fn bond(&self, a: u16, b: u16) -> Option<BondParam> {
         self.bonds.get(&(a.min(b), a.max(b))).copied()

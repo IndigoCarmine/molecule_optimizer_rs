@@ -64,7 +64,10 @@ fn solve(guess: f64, target: f64, f: impl Fn(f64) -> f64) -> f64 {
 }
 
 fn parse(line: &str) -> Option<Element> {
-    let f: Vec<f64> = line.split('\t').map(|x| x.trim().parse().ok()).collect::<Option<_>>()?;
+    let f: Vec<f64> = line
+        .split('\t')
+        .map(|x| x.trim().parse().ok())
+        .collect::<Option<_>>()?;
     let z = f[0] as u8;
     let (n, core) = match z {
         1 => (1, 1.0),
@@ -91,7 +94,11 @@ fn parse(line: &str) -> Option<Element> {
         gp2: f[11],
         hsp: f[12],
         eheat: f[13],
-        gauss: f[14..26].chunks(3).filter(|g| g[0] != 0.0).map(|g| [g[0], g[1], g[2]]).collect(),
+        gauss: f[14..26]
+            .chunks(3)
+            .filter(|g| g[0] != 0.0)
+            .map(|g| [g[0], g[1], g[2]])
+            .collect(),
         d1: 0.0,
         d2: 0.0,
         rho: [0.5 * HARTREE_EV / f[8]; 3],
@@ -99,14 +106,19 @@ fn parse(line: &str) -> Option<Element> {
     };
     if norb == 4 {
         let (zs, zp, q) = (e.zeta[0], e.zeta[1], n as f64);
-        e.d1 = (2.0 * q + 1.0) * (4.0 * zs * zp).powf(q + 0.5) / (zs + zp).powf(2.0 * q + 2.0) / 3f64.sqrt();
+        e.d1 = (2.0 * q + 1.0) * (4.0 * zs * zp).powf(q + 0.5)
+            / (zs + zp).powf(2.0 * q + 2.0)
+            / 3f64.sqrt();
         e.d2 = ((4.0 * q * q + 6.0 * q + 2.0) / 20.0).sqrt() / zp;
         let hsp = e.hsp.max(1e-7) / HARTREE_EV;
         let hpp = (0.5 * (e.gpp - e.gp2)).max(0.1) / HARTREE_EV;
         let (dd, qq) = (e.d1 * e.d1, e.d2 * e.d2);
-        let ad = solve((hsp / dd).cbrt(), hsp, |a| 0.5 * a - 0.5 / (4.0 * dd + 1.0 / (a * a)).sqrt());
+        let ad = solve((hsp / dd).cbrt(), hsp, |a| {
+            0.5 * a - 0.5 / (4.0 * dd + 1.0 / (a * a)).sqrt()
+        });
         let aq = solve((hpp / (3.0 * qq * qq)).powf(0.2), hpp, |a| {
-            0.25 * a - 0.5 / (4.0 * qq + 1.0 / (a * a)).sqrt() + 0.25 / (8.0 * qq + 1.0 / (a * a)).sqrt()
+            0.25 * a - 0.5 / (4.0 * qq + 1.0 / (a * a)).sqrt()
+                + 0.25 / (8.0 * qq + 1.0 / (a * a)).sqrt()
         });
         e.rho[1] = 0.5 / ad;
         e.rho[2] = 0.5 / aq;
@@ -114,7 +126,13 @@ fn parse(line: &str) -> Option<Element> {
         let k = core - 2.0;
         let l = k.min(6.0 - k);
         let pairs = 0.5 * l * (l - 1.0) / 2.0;
-        e.eisol = 2.0 * e.uss + k * e.upp + e.gss + 2.0 * k * e.gsp + (k * (k - 1.0) / 2.0 + pairs) * e.gp2 - pairs * e.gpp - k * e.hsp;
+        e.eisol = 2.0 * e.uss
+            + k * e.upp
+            + e.gss
+            + 2.0 * k * e.gsp
+            + (k * (k - 1.0) / 2.0 + pairs) * e.gp2
+            - pairs * e.gpp
+            - k * e.hsp;
     }
     Some(e)
 }
@@ -123,7 +141,13 @@ fn parse(line: &str) -> Option<Element> {
 pub(crate) fn am1(z: u8) -> Option<&'static Element> {
     static TABLE: OnceLock<Vec<Element>> = OnceLock::new();
     TABLE
-        .get_or_init(|| include_str!("../data/mopac/am1.tsv").lines().filter(|l| !l.starts_with('#')).filter_map(parse).collect())
+        .get_or_init(|| {
+            include_str!("../data/mopac/am1.tsv")
+                .lines()
+                .filter(|l| !l.starts_with('#'))
+                .filter_map(parse)
+                .collect()
+        })
         .iter()
         .find(|e| e.z == z)
 }

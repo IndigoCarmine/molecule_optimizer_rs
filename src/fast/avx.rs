@@ -123,14 +123,22 @@ impl Lane for A4 {
         // NaN, giving `f64::max` semantics.
         unsafe {
             let b = _mm256_set1_pd(o);
-            A4(_mm256_blendv_pd(_mm256_max_pd(self.0, b), self.0, _mm256_cmp_pd::<_CMP_UNORD_Q>(b, b)))
+            A4(_mm256_blendv_pd(
+                _mm256_max_pd(self.0, b),
+                self.0,
+                _mm256_cmp_pd::<_CMP_UNORD_Q>(b, b),
+            ))
         }
     }
     #[inline(always)]
     fn min(self, o: f64) -> Self {
         unsafe {
             let b = _mm256_set1_pd(o);
-            A4(_mm256_blendv_pd(_mm256_min_pd(self.0, b), self.0, _mm256_cmp_pd::<_CMP_UNORD_Q>(b, b)))
+            A4(_mm256_blendv_pd(
+                _mm256_min_pd(self.0, b),
+                self.0,
+                _mm256_cmp_pd::<_CMP_UNORD_Q>(b, b),
+            ))
         }
     }
     #[inline(always)]
@@ -160,6 +168,20 @@ impl Lane for A4 {
     #[inline(always)]
     fn any(m: MA4) -> bool {
         unsafe { _mm256_movemask_pd(m.0) != 0 }
+    }
+    #[inline(always)]
+    fn flag_mask<const FLAG: u8>(flags: [u8; 4]) -> MA4 {
+        unsafe {
+            let bytes = _mm_cvtsi32_si128(i32::from_le_bytes(flags));
+            let words = _mm_unpacklo_epi8(bytes, _mm_setzero_si128());
+            let bits = _mm_and_si128(words, _mm_set1_epi16(i16::from(FLAG)));
+            let mask = _mm_cmpgt_epi16(bits, _mm_setzero_si128());
+            // Widen four 16-bit boolean masks to four 64-bit lane masks.
+            let lanes = _mm_unpacklo_epi16(mask, mask);
+            let lo = _mm_castsi128_pd(_mm_unpacklo_epi32(lanes, lanes));
+            let hi = _mm_castsi128_pd(_mm_unpackhi_epi32(lanes, lanes));
+            MA4(_mm256_insertf128_pd::<1>(_mm256_castpd128_pd256(lo), hi))
+        }
     }
     #[inline(always)]
     fn map(self, f: impl Fn(f64) -> f64) -> Self {

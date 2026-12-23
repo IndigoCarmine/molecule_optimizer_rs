@@ -161,7 +161,7 @@ pub fn single_point(mol: &Molecule, builder: &Am1Builder) -> Result<Am1Result> {
         heat_of_formation: heat,
         electronic_energy: s.electronic,
         core_repulsion: s.core,
-        gradient: g.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect(),
+        gradient: g.as_chunks::<3>().0.to_vec(),
         charges: h.charges(&s.density),
         dipole: h.dipole(&pos, &s.density, com).map(|x| x * DEBYE),
         orbital_energies: s.orbital_energies,

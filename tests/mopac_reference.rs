@@ -6,6 +6,7 @@
 //! differences of the energy to 2e-5.
 
 use molecule_optimizer_rs::calc::{self, OptimizeOptions};
+use molecule_optimizer_rs::io::molfile::read_sdf_lenient;
 use molecule_optimizer_rs::mopac::{Am1Builder, single_point};
 use molecule_optimizer_rs::optim::{MinimizeOptions, MinimizeStatus};
 use molecule_optimizer_rs::{Atom, Molecule};
@@ -152,4 +153,28 @@ fn optimizations() {
     };
     let bad: Vec<String> = cases().par_iter().filter_map(run).collect();
     assert!(bad.is_empty(), "{bad:?}");
+}
+
+/// Distorted structures from `tools/mopac_fuzz` (`--seed 1`) for which DIIS
+/// from the start ends in an excited state, 40 to 100 kcal/mol too high, or
+/// does not converge. `HEAT` is OpenMOPAC's, with the peptide correction.
+#[test]
+fn scf_finds_the_ground_state() {
+    let mols = read_sdf_lenient(include_str!("data/mopac/scf.sdf"));
+    assert_eq!(mols.len(), 5);
+    let am1 = Am1Builder {
+        peptide_correction: true,
+        ..Default::default()
+    };
+    for m in mols {
+        let m = m.unwrap();
+        let heat: f64 = m.props["HEAT"].trim().parse().unwrap();
+        let r = single_point(&m, &am1).unwrap();
+        assert!(
+            (r.heat_of_formation - heat).abs() < 1e-3,
+            "{}: {} instead of {heat}",
+            m.name,
+            r.heat_of_formation
+        );
+    }
 }

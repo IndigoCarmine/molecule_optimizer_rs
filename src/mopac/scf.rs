@@ -19,7 +19,8 @@ pub struct ScfOptions {
     /// Largest element of the commutator `[F, P]` (eV) at convergence.
     pub tolerance: f64,
     /// Iteration limit of each attempt. When it is reached the calculation
-    /// is repeated from the atomic densities with a level shift.
+    /// is repeated from the density of lowest energy, then from the atomic
+    /// densities with a level shift.
     pub max_iters: usize,
 }
 
@@ -34,6 +35,11 @@ impl Default for ScfOptions {
 
 /// Level shifts (eV) of the successive SCF attempts.
 const LEVEL_SHIFTS: [f64; 3] = [0.0, 3.0, 12.0];
+/// Errors (eV) at which DIIS takes over from optimal damping; the later ones
+/// are for the repetitions after DIIS went up in energy or did not converge.
+const DIIS_START: [f64; 3] = [0.1, 0.01, 0.001];
+/// Differences of electronic energies (eV) below this are rounding errors.
+const ENERGY_NOISE: f64 = 1e-6;
 const DIIS_SIZE: usize = 8;
 
 /// Molecule-specific tables of the Hamiltonian.
@@ -282,70 +288,52 @@ impl Hamiltonian {
                 "AM1: coinciding atoms or invalid coordinates".into(),
             ));
         }
-        let mut iterations = 0;
         let starts = guess
             .into_iter()
             .map(|g| (g.clone(), 0.0))
             .chain(LEVEL_SHIFTS.iter().map(|&s| (self.atomic_density(), s)));
-        for (p, shift) in starts {
-            if let Some(mut s) = self.attempt(&terms, &h, p, shift, opts, &mut iterations) {
-                s.core = core;
-                return Ok(s);
+        let mut run = Scf {
+            hamiltonian: self,
+            terms: &terms,
+            h: &h,
+            opts,
+            iterations: 0,
+            lowest: None,
+        };
+        let mut best: Option<Solution> = None;
+        'starts: for (mut p, shift) in starts {
+            for diis_start in DIIS_START {
+                let solution = run.attempt(p, shift, diis_start);
+                let Some((lowest, density)) = &run.lowest else {
+                    continue 'starts;
+                };
+                if let Some(s) = solution
+                    && best.as_ref().is_none_or(|b| s.electronic < b.electronic)
+                {
+                    best = Some(s);
+                }
+                // A solution above a density met on the way is an excited
+                // state or a saddle point: go down from that density.
+                if best
+                    .as_ref()
+                    .is_some_and(|b| b.electronic <= lowest + ENERGY_NOISE)
+                {
+                    break 'starts;
+                }
+                p = density.clone();
             }
+        }
+        let iterations = run.iterations;
+        if let Some(s) = best {
+            return Ok(Solution {
+                core,
+                iterations,
+                ..s
+            });
         }
         Err(Error::ForceField(format!(
             "AM1: SCF not converged after {iterations} iterations"
         )))
-    }
-
-    fn attempt(
-        &self,
-        terms: &[PairTerms<f64>],
-        h: &DMatrix<f64>,
-        mut p: DMatrix<f64>,
-        shift: f64,
-        opts: &ScfOptions,
-        iterations: &mut usize,
-    ) -> Option<Solution> {
-        let mut diis = Diis::default();
-        for _ in 0..opts.max_iters {
-            *iterations += 1;
-            let mut f = h.clone();
-            self.one_center(&p, &mut f);
-            self.two_center(terms, &p, &mut f);
-            let electronic = 0.5
-                * p.iter()
-                    .zip(h.iter().zip(f.iter()))
-                    .map(|(p, (h, f))| p * (h + f))
-                    .sum::<f64>();
-            let fp = &f * &p;
-            let err = &fp - fp.transpose();
-            let e = err.amax();
-            if !e.is_finite() {
-                return None;
-            }
-            // The first density need not be idempotent, so the commutator
-            // only counts once the density comes from a diagonalization.
-            if e < opts.tolerance && !diis.is_empty() {
-                let mut orbital_energies: Vec<f64> =
-                    f.symmetric_eigenvalues().iter().copied().collect();
-                orbital_energies.sort_by(f64::total_cmp);
-                return Some(Solution {
-                    density: p,
-                    orbital_energies,
-                    electronic,
-                    core: 0.0,
-                    iterations: *iterations,
-                });
-            }
-            let mut fx = diis.extrapolate(f, err);
-            if shift > 0.0 && e > 1e-3 {
-                // raises the virtual orbitals by `shift`
-                fx -= &p * (0.5 * shift);
-            }
-            p = self.density(fx);
-        }
-        None
     }
 
     fn density(&self, f: DMatrix<f64>) -> DMatrix<f64> {
@@ -460,6 +448,92 @@ fn packed(p: &DMatrix<f64>, o: usize, n: usize) -> [f64; NPAIR] {
         q[pair(m, m)] = p[(o + m, o + m)];
     }
     q
+}
+
+/// The SCF runs at one geometry.
+struct Scf<'a> {
+    hamiltonian: &'a Hamiltonian,
+    terms: &'a [PairTerms<f64>],
+    h: &'a DMatrix<f64>,
+    opts: &'a ScfOptions,
+    iterations: usize,
+    /// The lowest electronic energy (eV) of all densities so far, with its
+    /// density.
+    lowest: Option<(f64, DMatrix<f64>)>,
+}
+
+impl Scf<'_> {
+    /// One SCF run from the density `p`: optimal damping while the error is
+    /// above `diis_start` (eV), then DIIS.
+    fn attempt(&mut self, mut p: DMatrix<f64>, shift: f64, diis_start: f64) -> Option<Solution> {
+        let mut diis = Diis::default();
+        let mut mix: Option<(DMatrix<f64>, DMatrix<f64>)> = None;
+        for it in 0..self.opts.max_iters {
+            self.iterations += 1;
+            let mut f = self.h.clone();
+            self.hamiltonian.one_center(&p, &mut f);
+            self.hamiltonian.two_center(self.terms, &p, &mut f);
+            let electronic = 0.5
+                * p.iter()
+                    .zip(self.h.iter().zip(f.iter()))
+                    .map(|(p, (h, f))| p * (h + f))
+                    .sum::<f64>();
+            let fp = &f * &p;
+            let err = &fp - fp.transpose();
+            let e = err.amax();
+            if !e.is_finite() {
+                return None;
+            }
+            // The first density need not be idempotent, so the commutator
+            // only counts once the density comes from a diagonalization.
+            if e < self.opts.tolerance && it > 0 {
+                let mut orbital_energies: Vec<f64> =
+                    f.symmetric_eigenvalues().iter().copied().collect();
+                orbital_energies.sort_by(f64::total_cmp);
+                return Some(Solution {
+                    density: p,
+                    orbital_energies,
+                    electronic,
+                    core: 0.0,
+                    iterations: self.iterations,
+                });
+            }
+            if self.lowest.as_ref().is_none_or(|l| electronic < l.0) {
+                self.lowest = Some((electronic, p.clone()));
+            }
+            // Optimal damping (Cancès, Le Bris) mixes the densities so that the
+            // energy goes down in every step.
+            let mut fx = if diis.is_empty() && e > diis_start {
+                let (pm, fm) = match mix.take() {
+                    None => (p.clone(), f),
+                    Some((mut pm, mut fm)) => {
+                        // E(pm + x (p - pm)) is a parabola in x
+                        let (dp, df) = (&p - &pm, f - &fm);
+                        let (slope, curvature) = (fm.dot(&dp), df.dot(&dp));
+                        let x = if -slope < curvature {
+                            (-slope / curvature).max(0.0)
+                        } else {
+                            1.0
+                        };
+                        pm += dp * x;
+                        fm += df * x;
+                        (pm, fm)
+                    }
+                };
+                let fx = fm.clone();
+                mix = Some((pm, fm));
+                fx
+            } else {
+                diis.extrapolate(f, err)
+            };
+            if shift > 0.0 && e > 1e-3 {
+                // raises the virtual orbitals by `shift`
+                fx -= &p * (0.5 * shift);
+            }
+            p = self.hamiltonian.density(fx);
+        }
+        None
+    }
 }
 
 /// Pulay's direct inversion of the iterative subspace.

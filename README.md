@@ -63,6 +63,7 @@ let r = single_point(&mol, &am1)?;    // r.heat_of_formation, r.charges, r.dipol
 - Use `MinimizeOptions::mopac()` for optimizations. The default options (RDKit's BFGS) take a first step proportional to the gradient, which can pull small molecules such as I2 apart.
 - MOPAC adds a small torsion term to peptide bonds unless `NOMM` is given; here it is off unless `peptide_correction` is set.
 - Checked against OpenMOPAC 23.2: `tests/mopac_reference.rs`. On the benchmark set (109 molecules, up to 76 atoms) the charges agree within 4e-4 e.
+- Random molecules: `tools/mopac_fuzz` (the MOPAC counterpart of `tools/rdkit_fuzz`) compares single points and EF optimizations with an OpenMOPAC executable (`cd tools/mopac_fuzz && uv run fuzz.py --mopac <path>`).
 
 ### AM1-BCC charges for GAFF
 

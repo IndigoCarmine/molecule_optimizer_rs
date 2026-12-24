@@ -10,3 +10,6 @@
 /tools/mace_fuzz/results*/
 /tools/mace_fuzz/results.log
 /tools/mace_fuzz/__pycache__/
+/tools/mopac_fuzz/.venv/
+/tools/mopac_fuzz/results*/
+/tools/mopac_fuzz/__pycache__/

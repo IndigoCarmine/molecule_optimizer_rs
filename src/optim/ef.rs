@@ -27,6 +27,19 @@
 //! up there with a large gradient. Here, the last trial is accepted if its
 //! energy change cannot come from the gradient, and the optimization goes on
 //! behind the step with a fresh Hessian and trust radius.
+//!
+//! Changes for reaching the gradient criterion:
+//! - MOPAC leaves out modes with a curvature below 0.01 from Newton steps, as
+//!   translations or rotations. Here, their gradient is zero anyway, and a
+//!   soft mode with a gradient must not be ignored.
+//! - Energy changes below 0.01 kcal/mol are accepted without comparison with
+//!   the prediction, as in MOPAC, but a small rise is rejected if the
+//!   gradients along the step confirm it, and the Hessian is updated with the
+//!   trial. Otherwise, the steps can alternate between the two sides of a
+//!   curved valley.
+//! - If the energy is stationary but the gradient is not below the limit,
+//!   the result is the best structure visited, and `Converged` only if its
+//!   gradient norm is below 0.1 kcal/mol/Å.
 
 use super::{IterationInfo, MinimizeOptions, MinimizeResult, MinimizeStatus, Observer};
 use crate::ff::ForceField;
@@ -41,6 +54,8 @@ const DDMIN: f64 = 1e-4;
 /// Energy changes (kcal/mol) below which the quadratic model is not judged.
 const DEMIN: f64 = 1e-2;
 const GMIN: f64 = 5.0;
+/// Gradient norm that is acceptable if the energy is stationary.
+const GSTAT: f64 = 0.1;
 /// An energy change more than this many times the predicted one, at the
 /// smallest trust radius, is a discontinuity of the energy.
 const JUMP: f64 = 10.0;
@@ -49,13 +64,9 @@ const JUMP: f64 = 10.0;
 fn step_coeffs(eig: &DVector<f64>, fx: &DVector<f64>, lambda: f64) -> DVector<f64> {
     DVector::from_iterator(
         eig.len(),
-        eig.iter().zip(fx.iter()).map(|(&e, &f)| {
-            if f == 0.0 || (lambda == 0.0 && e.abs() < 1e-2) {
-                0.0
-            } else {
-                f / (lambda - e)
-            }
-        }),
+        eig.iter()
+            .zip(fx.iter())
+            .map(|(&e, &f)| if f == 0.0 { 0.0 } else { f / (lambda - e) }),
     )
 }
 
@@ -83,8 +94,8 @@ fn bisect(hi: f64, below: impl Fn(f64) -> bool) -> f64 {
     lo
 }
 
-/// `formd`: step (eigenvector basis) and the shift λ.
-fn form_step(eig: &DVector<f64>, fx: &DVector<f64>, dmax: f64, last: f64) -> (DVector<f64>, f64) {
+/// `formd`: step (eigenvector basis).
+fn form_step(eig: &DVector<f64>, fx: &DVector<f64>, dmax: f64, last: f64) -> DVector<f64> {
     let lowest = eig
         .iter()
         .zip(fx.iter())
@@ -94,7 +105,7 @@ fn form_step(eig: &DVector<f64>, fx: &DVector<f64>, dmax: f64, last: f64) -> (DV
     if lowest > 0.0 {
         let d = step_coeffs(eig, fx, 0.0);
         if d.norm() < dmax + 1e-6 {
-            return (d, 0.0);
+            return d;
         }
     }
     let top = lowest.min(0.0);
@@ -113,11 +124,11 @@ fn form_step(eig: &DVector<f64>, fx: &DVector<f64>, dmax: f64, last: f64) -> (DV
         d *= 2.0 * last / len;
     }
     if d.norm() < dmax + 1e-6 {
-        return (d, lambda);
+        return d;
     }
     // step of the length dmax
     let lambda = bisect(lambda, |l| step_coeffs(eig, fx, l).norm() < dmax);
-    (step_coeffs(eig, fx, lambda), lambda)
+    step_coeffs(eig, fx, lambda)
 }
 
 /// BFGS update of the Hessian for the step `d` and gradient change `y`.
@@ -145,20 +156,24 @@ pub(super) fn minimize_ef_impl(
         iterations,
         grad_rms: 0.0,
     };
-    // where the last step up a discontinuity started
-    let mut ledge: Option<(f64, Vec<f64>)> = None;
-    // without convergence, the better one of the last structure and the ledge
-    let give_up = |pos: &mut [f64], energy: f64, ledge: Option<(f64, Vec<f64>)>, it| {
-        let energy = match ledge {
-            Some((e, p)) if e < energy => {
-                pos.copy_from_slice(&p);
-                ff.on_accepted_step(pos);
-                e
-            }
-            _ => energy,
+    // without convergence, the best structure visited: energy, gradient norm
+    // and coordinates
+    let mut best = (f64::INFINITY, f64::INFINITY, pos.to_vec());
+    let give_up = |pos: &mut [f64], best: (f64, f64, Vec<f64>), stationary: bool, it| {
+        let (energy, gnorm, p) = best;
+        if *pos != p[..] {
+            pos.copy_from_slice(&p);
+            ff.on_accepted_step(pos);
+        }
+        let status = if stationary && gnorm < GSTAT {
+            MinimizeStatus::Converged
+        } else {
+            MinimizeStatus::MaxIterations
         };
-        finish(MinimizeStatus::MaxIterations, energy, it)
+        finish(status, energy, it)
     };
+    // energy where the last step up a discontinuity started
+    let mut ledge = f64::INFINITY;
     let mut grad = DVector::zeros(n);
     let mut energy = ff.energy_grad(pos, grad.as_mut_slice());
     let initial = || DMatrix::from_diagonal_element(n, n, INITIAL_HESSIAN);
@@ -175,20 +190,20 @@ pub(super) fn minimize_ef_impl(
     while energy.is_finite() && n > 0 {
         let gnorm = grad.norm();
         if !endless {
+            if energy < best.0 {
+                best = (energy, gnorm, pos.to_vec());
+            }
             if gnorm < opts.force_tol {
                 return finish(MinimizeStatus::Converged, energy, it);
             }
             if it >= opts.max_iters {
-                return give_up(pos, energy, ledge, it);
+                return give_up(pos, best, false, it);
             }
             // energy essentially stationary
             if it > 5 {
                 if lowest - energy < 1e-5 {
-                    if stalled > 15 || (gnorm < 0.1 && stalled > 9) {
-                        if ledge.as_ref().is_some_and(|l| l.0 < energy) {
-                            return give_up(pos, energy, ledge, it);
-                        }
-                        return finish(MinimizeStatus::Converged, energy, it);
+                    if stalled > 15 || (gnorm < GSTAT && stalled > 9) {
+                        return give_up(pos, best, true, it);
                     }
                     stalled += 1;
                 } else {
@@ -207,22 +222,16 @@ pub(super) fn minimize_ef_impl(
 
         let SymmetricEigen {
             mut eigenvalues,
-            eigenvectors,
+            mut eigenvectors,
         } = hess.clone().symmetric_eigen();
         let mut fx = eigenvectors.tr_mul(&grad);
-        for (e, f) in eigenvalues.iter_mut().zip(fx.iter_mut()) {
-            if e.abs() < 1e-6 {
-                *e = 0.0;
-                *f = 0.0;
-            }
-        }
         let mut crossed = false;
         // step within the trust radius, shortened until it is acceptable
         let accepted = loop {
             if dmax < DDMIN || fx.amax() == 0.0 {
                 break None;
             }
-            let (c, lambda) = form_step(&eigenvalues, &fx, dmax, last_step);
+            let c = form_step(&eigenvalues, &fx, dmax, last_step);
             let len = c.norm();
             let d = &eigenvectors * &c * accel;
             for (t, (p, d)) in trial.iter_mut().zip(pos.iter().zip(d.iter())) {
@@ -231,12 +240,27 @@ pub(super) fn minimize_ef_impl(
             new_grad.fill(0.0);
             let e = ff.energy_grad(&trial, new_grad.as_mut_slice());
             let predicted: f64 = (0..n)
-                .filter(|&i| (lambda - eigenvalues[i]).abs() >= 1e-2)
                 .map(|i| c[i] * (fx[i] + 0.5 * c[i] * eigenvalues[i]))
                 .sum();
             let actual = e - energy;
             let ratio = actual / predicted;
             let small = predicted.abs() <= DEMIN && actual.abs() <= DEMIN;
+            // the slopes at both ends confirm a rise, and a shorter step is possible
+            let uphill = small
+                && actual > 0.0
+                && d.dot(&grad) + d.dot(&new_grad) > 0.0
+                && dmax.min(len) / 2.0 >= DDMIN;
+            if uphill {
+                // twice the assumed curvature or more: learn it from the trial
+                update_hessian(&mut hess, &d, &(&new_grad - &grad));
+                let eig = hess.clone().symmetric_eigen();
+                eigenvalues = eig.eigenvalues;
+                eigenvectors = eig.eigenvectors;
+                fx = eigenvectors.tr_mul(&grad);
+                dmax = dmax.min(len) / 2.0;
+                accel = 1.0;
+                continue;
+            }
             if !e.is_finite() || (!small && !(0.0..=1000.0).contains(&ratio)) {
                 dmax = dmax.min(len) / 2.0;
                 accel = 1.0;
@@ -244,7 +268,7 @@ pub(super) fn minimize_ef_impl(
                 crossed = dmax < DDMIN
                     && e.is_finite()
                     && actual.abs() > DEMIN.max(JUMP * predicted.abs())
-                    && (actual < 0.0 || ledge.as_ref().is_none_or(|l| energy < l.0 - DEMIN));
+                    && (actual < 0.0 || energy < ledge - DEMIN);
                 if crossed {
                     break Some((d, e));
                 }
@@ -271,7 +295,7 @@ pub(super) fn minimize_ef_impl(
         match accepted {
             Some((_, e)) if crossed => {
                 if e > energy {
-                    ledge = Some((energy, pos.to_vec()));
+                    ledge = energy;
                 }
                 pos.copy_from_slice(&trial);
                 energy = e;
@@ -299,7 +323,7 @@ pub(super) fn minimize_ef_impl(
                 last_step = 0.0;
                 old_grad = None;
             }
-            None => return give_up(pos, energy, ledge, it),
+            None => return give_up(pos, best, false, it),
         }
         if let ControlFlow::Break(()) = observer.on_iteration(&IterationInfo {
             iteration: it,
@@ -383,6 +407,54 @@ mod tests {
         assert_eq!(r.status, MinimizeStatus::MaxIterations);
         assert!(r.iterations < 200, "{r:?}");
         assert!(p[0] >= 1.0 && r.energy < 4.1, "{r:?} {p:?}");
+    }
+
+    #[test]
+    fn soft_mode_with_a_gradient() {
+        // slope 0.6 with a curvature of about 1e-4
+        let (r, p) = run(
+            |x| {
+                let s = (1.0 + x * x).sqrt();
+                (0.6 * s, 0.6 * x / s)
+            },
+            20.0,
+        );
+        assert_eq!(r.status, MinimizeStatus::Converged, "{r:?} {p:?}");
+        assert!(p[0].abs() < 0.1, "{r:?} {p:?}");
+    }
+
+    /// Soft and curved valley `y = a x²`.
+    struct Valley(f64);
+    impl Contrib for Valley {
+        fn energy(&self, p: &[f64]) -> f64 {
+            let u = p[1] - self.0 * p[0] * p[0];
+            50.0 * u * u + 0.25 * p[0] * p[0] + 100.0 * p[2] * p[2]
+        }
+        fn grad(&self, p: &[f64], g: &mut [f64]) {
+            let u = p[1] - self.0 * p[0] * p[0];
+            g[0] += 0.5 * p[0] - 200.0 * self.0 * p[0] * u;
+            g[1] += 100.0 * u;
+            g[2] += 200.0 * p[2];
+        }
+    }
+
+    #[test]
+    fn does_not_alternate_across_a_curved_valley() {
+        for a in [0.2, 0.5, 1.0, 2.0] {
+            for x in [0.5, 0.8, 1.0, 1.5] {
+                for y in [0.0, 0.1, 0.5] {
+                    let mut ff = ContribForceField::new(1, 3);
+                    ff.add_contrib(Box::new(Valley(a)));
+                    let mut p = [x, y, 0.0];
+                    let r = minimize(&ff, &mut p, &MinimizeOptions::mopac(), &mut NoObserver);
+                    let g = r.grad_rms * 3f64.sqrt();
+                    assert!(
+                        r.status == MinimizeStatus::Converged && g < 0.05,
+                        "{a} {x} {y}: {r:?} {p:?}"
+                    );
+                }
+            }
+        }
     }
 
     /// Urea from a structure where the peptide correction jumps by 6 kcal/mol

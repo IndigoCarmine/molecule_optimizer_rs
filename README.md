@@ -61,6 +61,7 @@ let r = single_point(&mol, &am1)?;    // r.heat_of_formation, r.charges, r.dipol
 - Elements: H, C, N, O, F, Si, P, S, Cl, Br, I; closed shells only; all hydrogens must be explicit atoms.
 - `r.charges` are MOPAC's "net atomic charges", not AM1-BCC charges. Do not pass them to `GaffBuilder`; use `am1_bcc_charges` (below).
 - Use `MinimizeOptions::mopac()` for optimizations. The default options (RDKit's BFGS) take a first step proportional to the gradient, which can pull small molecules such as I2 apart.
+- An optimization can end at a saddle point, as with other gradient-following optimizers. `leave_saddles: true` in the `MinimizeOptions` checks the result with a numerical Hessian and continues downhill if needed: of 300 random molecules (up to 14 heavy atoms), 10 ended lower, by up to 2.9 kcal/mol, and none higher; the optimizations took about 55 % longer. It works with every `Algorithm` and is off by default.
 - MOPAC adds a small torsion term to peptide bonds unless `NOMM` is given; here it is off unless `peptide_correction` is set.
 - Checked against OpenMOPAC 23.2: `tests/mopac_reference.rs`. On the benchmark set (109 molecules, up to 76 atoms) the charges agree within 4e-4 e.
 - Random molecules: `tools/mopac_fuzz` (the MOPAC counterpart of `tools/rdkit_fuzz`) compares single points and EF optimizations with an OpenMOPAC executable (`cd tools/mopac_fuzz && uv run fuzz.py --mopac <path>`).

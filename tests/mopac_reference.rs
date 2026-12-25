@@ -181,3 +181,30 @@ fn scf_finds_the_ground_state() {
         );
     }
 }
+
+/// Planar ammonia is a saddle point without a gradient out of the plane.
+#[test]
+fn leave_saddles_makes_planar_ammonia_pyramidal() {
+    let mut mol = Molecule::new();
+    mol.add_atom(Atom::new(7), [0.0; 3]);
+    let (x, y) = (-0.5, 0.75f64.sqrt());
+    for p in [[1.0, 0.0, 0.0], [x, y, 0.0], [x, -y, 0.0]] {
+        mol.add_atom(Atom::new(1), p);
+    }
+    let optimize = |leave_saddles| {
+        let opts = OptimizeOptions {
+            minimize: MinimizeOptions {
+                leave_saddles,
+                ..MinimizeOptions::mopac()
+            },
+            ..Default::default()
+        };
+        let r = calc::optimize::optimize(&mol, &Am1Builder::default(), &opts).unwrap();
+        assert_eq!(r.status, MinimizeStatus::Converged);
+        r.energy
+    };
+    let (planar, minimum) = (optimize(false), optimize(true));
+    // OpenMOPAC from a pyramidal start
+    assert!((minimum - -7.29367).abs() < 1e-3, "{minimum}");
+    assert!(planar > minimum + 1.0, "{planar} {minimum}");
+}

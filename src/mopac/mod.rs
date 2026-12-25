@@ -70,8 +70,11 @@ pub struct Am1Builder {
     pub scf: ScfOptions,
     /// Adds MOPAC's molecular-mechanics term for the torsion of peptide
     /// bonds (`3.3191·sin²φ` kcal/mol). MOPAC applies it unless `NOMM` is
-    /// given; AmberTools' sqm does not by default. Off by default. The
-    /// amide groups are found in the structure passed to the builder.
+    /// given; AmberTools' sqm does not by default. Off by default. As in
+    /// MOPAC, the amide groups are found from the interatomic distances at
+    /// every evaluation, so the energy has a step where a distance crosses
+    /// its limit (e.g. C=O of 1.3 Å). A minimization from a distorted
+    /// structure can get stuck there, also in MOPAC.
     pub peptide_correction: bool,
 }
 
@@ -128,7 +131,7 @@ impl ForceFieldBuilder for Am1Builder {
             last: Mutex::new(None),
         }));
         if self.peptide_correction {
-            ff.add_contribs(peptide::terms(mol));
+            ff.add_contribs(peptide::correction(mol));
         }
         ff.add_constraints(&mol.coords, constraints);
         Ok(ff)
@@ -145,7 +148,7 @@ pub fn single_point(mol: &Molecule, builder: &Am1Builder) -> Result<Am1Result> {
     h.gradient(&pos, &s.density, &mut g);
     let mut heat = h.heat(&s);
     if builder.peptide_correction
-        && let Some(t) = peptide::terms(mol)
+        && let Some(t) = peptide::correction(mol)
     {
         heat += t.energy_grad(&pos, &mut g);
     }

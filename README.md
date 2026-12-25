@@ -223,7 +223,7 @@ cargo run --release --example assembly_search
 
 Other benchmarks: `cargo bench --bench fast` (energy + gradient of up to ~2000-residue peptides, batch optimization of 1000 structures), `cargo bench --bench approx`, `cargo bench --bench gpu --features gpu`.
 
-On x86-64, SIMD kernels select AVX at runtime; `RUSTFLAGS="-C target-cpu=native"` can help further. Results of the minimizer can differ at rounding level between CPUs with and without FMA.
+On x86-64, SIMD kernels select AVX at runtime; `RUSTFLAGS="-C target-cpu=native"` can help further. The BFGS minimizer sums in RDKit's order and without fused multiply-add, so its results do not depend on whether the CPU has AVX or FMA.
 
 ## Testing
 

@@ -211,7 +211,7 @@ pub fn minimize_with(
             fire::fire_impl(ff, pos, &fo, endless, observer)
         }
         Algorithm::Ef => ef::minimize_ef_impl(ff, pos, opts, endless, observer),
-        _ => bfgs::minimize_bfgs_impl(ff, pos, opts, endless, bfgs::HessianPass::Fused, observer),
+        _ => bfgs::minimize_bfgs_impl(ff, pos, opts, endless, observer),
     };
     let mut g = vec![0.0; dim];
     res.energy = ff.energy_grad(pos, &mut g);

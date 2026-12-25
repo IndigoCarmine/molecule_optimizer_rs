@@ -245,324 +245,6 @@ impl PackedSym {
     }
 }
 
-/// Pending rank-2 BFGS update, applied lazily by the next [`fused_pass`]:
-/// `H[i][j] += xi[i]·w[j] − fac·hd[i]·xi[j]` with `w = (fac + fae·fac²)·xi
-/// − fac·hd`. This is RDKit's `H += fac·xi·xiᵀ − fad·hd·hdᵀ + fae·u·uᵀ`
-/// (`hd = H·dgrad`, `u = fac·xi − fad·hd`, `fad = 1/fae`) with the
-/// `hd·hdᵀ` terms, which cancel exactly, removed.
-struct Update<'a> {
-    xi: &'a [f64],
-    hd: &'a [f64],
-    w: &'a [f64],
-    fac: f64,
-}
-
-/// Four f64 lanes with multiply-add (fused where the CPU has FMA), for
-/// [`fused_pass`].
-trait Fma4: Copy {
-    fn ld(s: &[f64; 4]) -> Self;
-    fn st(self, s: &mut [f64; 4]);
-    fn splat(x: f64) -> Self;
-    /// `self·b + c`.
-    fn fma(self, b: Self, c: Self) -> Self;
-    fn hsum(self) -> f64;
-}
-
-/// Portable lanes (`a·b + c` without contraction).
-impl Fma4 for [f64; 4] {
-    #[inline(always)]
-    fn ld(s: &[f64; 4]) -> Self {
-        *s
-    }
-    #[inline(always)]
-    fn st(self, s: &mut [f64; 4]) {
-        *s = self;
-    }
-    #[inline(always)]
-    fn splat(x: f64) -> Self {
-        [x; 4]
-    }
-    #[inline(always)]
-    fn fma(self, b: Self, c: Self) -> Self {
-        std::array::from_fn(|l| self[l] * b[l] + c[l])
-    }
-    #[inline(always)]
-    fn hsum(self) -> f64 {
-        (self[0] + self[1]) + (self[2] + self[3])
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-mod avx {
-    use std::arch::x86_64::*;
-
-    /// `true` if the CPU has AVX (cached by `std`).
-    #[inline]
-    pub fn has_avx() -> bool {
-        std::arch::is_x86_feature_detected!("avx")
-    }
-
-    /// `true` if the CPU has AVX and FMA (cached by `std`).
-    #[inline]
-    pub fn has_fma() -> bool {
-        has_avx() && std::arch::is_x86_feature_detected!("fma")
-    }
-
-    /// AVX register; `FMA` selects fused multiply-add. Only constructed
-    /// inside `#[target_feature]` entry points guarded by [`has_avx`] /
-    /// [`has_fma`] (SAFETY of all `unsafe` blocks below).
-    #[derive(Clone, Copy)]
-    pub struct F4<const FMA: bool>(__m256d);
-
-    impl<const FMA: bool> super::Fma4 for F4<FMA> {
-        #[inline(always)]
-        fn ld(s: &[f64; 4]) -> Self {
-            F4(unsafe { _mm256_loadu_pd(s.as_ptr()) })
-        }
-        #[inline(always)]
-        fn st(self, s: &mut [f64; 4]) {
-            unsafe { _mm256_storeu_pd(s.as_mut_ptr(), self.0) }
-        }
-        #[inline(always)]
-        fn splat(x: f64) -> Self {
-            F4(unsafe { _mm256_set1_pd(x) })
-        }
-        #[inline(always)]
-        fn fma(self, b: Self, c: Self) -> Self {
-            F4(unsafe {
-                if FMA {
-                    _mm256_fmadd_pd(self.0, b.0, c.0)
-                } else {
-                    _mm256_add_pd(_mm256_mul_pd(self.0, b.0), c.0)
-                }
-            })
-        }
-        #[inline(always)]
-        fn hsum(self) -> f64 {
-            unsafe {
-                let s = _mm_add_pd(
-                    _mm256_castpd256_pd128(self.0),
-                    _mm256_extractf128_pd::<1>(self.0),
-                );
-                _mm_cvtsd_f64(_mm_add_sd(s, _mm_unpackhi_pd(s, s)))
-            }
-        }
-    }
-}
-
-/// One sweep over the packed inverse Hessian: applies the pending update
-/// `upd` (if any) to every stored element and computes `oa = H·a` and
-/// `ob = H·b` for the updated `H`. The matrix is read and written once per
-/// BFGS iteration (RDKit traverses it twice: `H·dgrad`, then update and
-/// `H·grad`).
-///
-/// Mathematically identical to RDKit `BFGSOpt.h`; the summation order
-/// differs (lane-parallel partial sums, FMA where the CPU has it), so
-/// results agree to rounding, not bit for bit.
-fn fused_pass(
-    h: &mut PackedSym,
-    upd: Option<&Update<'_>>,
-    a: &[f64],
-    b: &[f64],
-    oa: &mut [f64],
-    ob: &mut [f64],
-) {
-    let dim = h.dim;
-    assert!(a.len() == dim && b.len() == dim && oa.len() == dim && ob.len() == dim);
-    if let Some(u) = upd {
-        assert!(u.xi.len() == dim && u.hd.len() == dim && u.w.len() == dim);
-    }
-    // The first pass and a pass after a restart often only multiply by
-    // identity. Keep the normal traversal for nonfinite input (0 × Inf, etc.).
-    if h.implicit_identity && upd.is_none() && a.iter().chain(b).all(|x| x.is_finite()) {
-        for (out, &x) in oa.iter_mut().zip(a) {
-            *out = x + 0.0;
-        }
-        for (out, &x) in ob.iter_mut().zip(b) {
-            *out = x + 0.0;
-        }
-        return;
-    }
-    h.materialize();
-    oa.fill(0.0);
-    ob.fill(0.0);
-    #[cfg(target_arch = "x86_64")]
-    {
-        #[target_feature(enable = "avx,fma")]
-        unsafe fn fma(
-            h: &mut PackedSym,
-            upd: Option<&Update<'_>>,
-            a: &[f64],
-            b: &[f64],
-            oa: &mut [f64],
-            ob: &mut [f64],
-        ) {
-            fused_pass_lanes::<avx::F4<true>>(h, upd, a, b, oa, ob)
-        }
-        #[target_feature(enable = "avx")]
-        unsafe fn no_fma(
-            h: &mut PackedSym,
-            upd: Option<&Update<'_>>,
-            a: &[f64],
-            b: &[f64],
-            oa: &mut [f64],
-            ob: &mut [f64],
-        ) {
-            fused_pass_lanes::<avx::F4<false>>(h, upd, a, b, oa, ob)
-        }
-        // SAFETY: the CPU supports the enabled features (checked here).
-        if avx::has_fma() {
-            return unsafe { fma(h, upd, a, b, oa, ob) };
-        }
-        if avx::has_avx() {
-            return unsafe { no_fma(h, upd, a, b, oa, ob) };
-        }
-    }
-    fused_pass_lanes::<[f64; 4]>(h, upd, a, b, oa, ob)
-}
-
-/// [`fused_pass`] two rows `i, i+1` at a time: each row adds its row terms
-/// `H[i][j]·a[j]` to `oa[i]` (lane-parallel partial sums) and its column
-/// terms `H[i][j]·a[i]` to `oa[j]`, `j > i` (likewise for `b`); pairing
-/// the rows halves the loads and stores of `oa` / `ob`.
-#[inline(always)]
-fn fused_pass_lanes<V: Fma4>(
-    h: &mut PackedSym,
-    upd: Option<&Update<'_>>,
-    a: &[f64],
-    b: &[f64],
-    oa: &mut [f64],
-    ob: &mut [f64],
-) {
-    let dim = h.dim;
-    let none = Update {
-        xi: a,
-        hd: a,
-        w: a,
-        fac: 0.0,
-    };
-    let mut rest = &mut h.a[..];
-    let mut i = 0;
-    while i + 1 < dim {
-        let (r0, tail) = std::mem::take(&mut rest).split_at_mut(dim - i);
-        let (r1, tail) = tail.split_at_mut(dim - i - 1);
-        rest = tail;
-        match upd {
-            Some(u) => fused_rows::<V, true>(r0, r1, u, a, b, oa, ob, i),
-            None => fused_rows::<V, false>(r0, r1, &none, a, b, oa, ob, i),
-        }
-        i += 2;
-    }
-    if i < dim {
-        // last row of an odd dimension: only the diagonal element
-        let e = &mut rest[0];
-        if let Some(u) = upd {
-            *e += u.xi[i] * u.w[i] - (u.fac * u.hd[i]) * u.xi[i];
-        }
-        oa[i] += *e * a[i];
-        ob[i] += *e * b[i];
-    }
-}
-
-/// Rows `i, i+1` of [`fused_pass_lanes`] (`r0` = stored `H[i][i..dim]`,
-/// `r1` = `H[i+1][i+1..dim]`); the update is applied only if `UPD`.
-#[allow(clippy::too_many_arguments)]
-#[inline(always)]
-fn fused_rows<V: Fma4, const UPD: bool>(
-    r0: &mut [f64],
-    r1: &mut [f64],
-    u: &Update<'_>,
-    a: &[f64],
-    b: &[f64],
-    oa: &mut [f64],
-    ob: &mut [f64],
-    i: usize,
-) {
-    let k = i + 1;
-    // row factors of the update
-    let (p0, q0) = (u.xi[i], u.fac * u.hd[i]);
-    let (p1, q1) = (u.xi[k], u.fac * u.hd[k]);
-    let elem = |e: &mut f64, (p, q): (f64, f64), j: usize| {
-        if UPD {
-            *e += p * u.w[j] - q * u.xi[j];
-        }
-    };
-    let (ai, bi, ak, bk) = (a[i], b[i], a[k], b[k]);
-    // the 2×2 diagonal block
-    let ([h00, h01, r0 @ ..], [h11, r1 @ ..]) = (r0, r1) else {
-        unreachable!("rows i, i+1 of a packed matrix")
-    };
-    elem(h00, (p0, q0), i);
-    elem(h01, (p0, q0), k);
-    elem(h11, (p1, q1), k);
-    let (mut sa0, mut sb0) = (*h00 * ai + *h01 * ak, *h00 * bi + *h01 * bk);
-    let (mut sa1, mut sb1) = (*h01 * ai + *h11 * ak, *h01 * bi + *h11 * bk);
-    // columns j >= i+2, shared by both rows
-    let j0 = i + 2;
-    let (h0c, h0t) = r0.as_chunks_mut::<4>();
-    let (h1c, h1t) = r1.as_chunks_mut::<4>();
-    let n4 = h0c.len() * 4;
-    {
-        let (av0, bv0, av1, bv1) = (V::splat(ai), V::splat(bi), V::splat(ak), V::splat(bk));
-        let (pv0, nq0) = (V::splat(p0), V::splat(-q0));
-        let (pv1, nq1) = (V::splat(p1), V::splat(-q1));
-        let zero = V::splat(0.0);
-        let (mut va0, mut vb0, mut va1, mut vb1) = (zero, zero, zero, zero);
-        let rows = h0c.iter_mut().zip(h1c.iter_mut());
-        let outs = oa[j0..]
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(ob[j0..].as_chunks_mut::<4>().0);
-        let ins = a[j0..]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(b[j0..].as_chunks::<4>().0);
-        let ucols = u.w[j0..]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(u.xi[j0..].as_chunks::<4>().0);
-        for ((((h0, h1), (oac, obc)), (ac, bc)), (wc, xc)) in rows.zip(outs).zip(ins).zip(ucols) {
-            let (mut e0, mut e1) = (V::ld(h0), V::ld(h1));
-            if UPD {
-                let (w, x) = (V::ld(wc), V::ld(xc));
-                e0 = nq0.fma(x, pv0.fma(w, e0));
-                e1 = nq1.fma(x, pv1.fma(w, e1));
-                e0.st(h0);
-                e1.st(h1);
-            }
-            let (av, bv) = (V::ld(ac), V::ld(bc));
-            va0 = e0.fma(av, va0);
-            vb0 = e0.fma(bv, vb0);
-            va1 = e1.fma(av, va1);
-            vb1 = e1.fma(bv, vb1);
-            e1.fma(av1, e0.fma(av0, V::ld(oac))).st(oac);
-            e1.fma(bv1, e0.fma(bv0, V::ld(obc))).st(obc);
-        }
-        sa0 += va0.hsum();
-        sb0 += vb0.hsum();
-        sa1 += va1.hsum();
-        sb1 += vb1.hsum();
-    }
-    for (t, (e0, e1)) in h0t.iter_mut().zip(h1t.iter_mut()).enumerate() {
-        let j = j0 + n4 + t;
-        elem(e0, (p0, q0), j);
-        elem(e1, (p1, q1), j);
-        sa0 += *e0 * a[j];
-        sb0 += *e0 * b[j];
-        sa1 += *e1 * a[j];
-        sb1 += *e1 * b[j];
-        oa[j] += *e0 * ai + *e1 * ak;
-        ob[j] += *e0 * bi + *e1 * bk;
-    }
-    oa[i] += sa0;
-    ob[i] += sb0;
-    oa[k] += sa1;
-    ob[k] += sb1;
-}
-
 /// Vectors of the BFGS update (see [`packed_pass`]).
 struct UpdateVecs<'a> {
     xi: &'a [f64],
@@ -639,8 +321,9 @@ fn packed_pass<const SUB: bool>(
                 .all(|x| x.len() == dim)
         );
     }
-    // Multiplying by identity (see [`fused_pass`]); `0.0 ± x` keeps the
-    // sign of zero of the full sum.
+    // The first pass and a pass after a restart often only multiply by
+    // identity. Keep the normal traversal for nonfinite input (0 × Inf, etc.).
+    // `0.0 ± x` keeps the sign of zero of the full sum.
     if h.implicit_identity && upd.is_none() && v.iter().all(|x| x.is_finite()) {
         for (o, &x) in out.iter_mut().zip(v) {
             *o = acc::<SUB>(0.0, x);
@@ -841,19 +524,6 @@ impl BfgsWork {
     }
 }
 
-/// How [`minimize_bfgs_impl`] traverses the inverse Hessian.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum HessianPass {
-    /// One sweep per iteration ([`fused_pass`]): fastest, agrees with RDKit
-    /// to rounding.
-    Fused,
-    /// RDKit's products and sums in RDKit's order ([`packed_pass`], two
-    /// sweeps per iteration): bit-identical to RDKit. For minimizations that
-    /// stop far from convergence or decide between basins, where rounding
-    /// differences grow to visible ones (the distance-geometry embedder).
-    RdkitOrder,
-}
-
 /// The BFGS inverse Hessian update and the new direction `-H·grad` (into
 /// `dir`), operation by operation as in RDKit `BFGSOpt.h`. `dgrad` is
 /// overwritten like there; `hess_dgrad` and `scaled` are scratch.
@@ -897,18 +567,6 @@ fn rdkit_order_direction(
     }
 }
 
-/// RDKit BFGS minimization.
-///
-/// Same algorithm as RDKit `BFGSOpt.h` (line search, inverse Hessian
-/// update, convergence tests), with the symmetric inverse Hessian kept as a
-/// packed upper triangle (half the memory, see [`PackedSym`]) and traversed
-/// once per iteration: the update of iteration `k` is applied by the sweep
-/// of iteration `k + 1` that also computes `H·dgrad` and `H·grad`
-/// ([`fused_pass`]); the new direction `-H'·grad` is formed from `H·grad`
-/// and the rank-2 update terms. Results agree with RDKit to rounding; the
-/// distance-geometry embedder uses [`HessianPass::RdkitOrder`] instead, which
-/// agrees bit for bit.
-///
 /// `(point dimension, cap)` for [`linear_search`] from the force field's hint.
 fn point_step_limit(ff: &dyn ForceField) -> Option<(usize, f64)> {
     ff.max_point_step()
@@ -916,6 +574,14 @@ fn point_step_limit(ff: &dyn ForceField) -> Option<(usize, f64)> {
         .map(|c| (ff.dimension().max(1), c))
 }
 
+/// RDKit BFGS minimization.
+///
+/// Same algorithm as RDKit `BFGSOpt.h` (line search, inverse Hessian
+/// update, convergence tests), with the symmetric inverse Hessian kept as a
+/// packed upper triangle (half the memory, see [`PackedSym`]). Its products
+/// and sums run in RDKit's order: minimizations amplify rounding differences,
+/// up to ending in another minimum.
+///
 /// With `opts.force_tol <= 0` it runs in endless mode (see
 /// [`MinimizeOptions::force_tol`]): no convergence test, no iteration
 /// limit, and a stalled line search resets the inverse Hessian to identity
@@ -926,14 +592,7 @@ pub fn minimize_bfgs(
     opts: &MinimizeOptions,
     observer: &mut dyn Observer,
 ) -> MinimizeResult {
-    minimize_bfgs_impl(
-        ff,
-        pos,
-        opts,
-        opts.is_endless(),
-        HessianPass::Fused,
-        observer,
-    )
+    minimize_bfgs_impl(ff, pos, opts, opts.is_endless(), observer)
 }
 
 /// [`minimize_bfgs`] with endless mode chosen explicitly (`false` keeps the
@@ -943,26 +602,22 @@ pub(crate) fn minimize_bfgs_impl(
     pos: &mut [f64],
     opts: &MinimizeOptions,
     endless: bool,
-    hessian_pass: HessianPass,
     observer: &mut dyn Observer,
 ) -> MinimizeResult {
     let dim = pos.len();
     let scaling = opts.rdkit_grad_scaling;
-    let mut work = BfgsWork::new(dim, 9);
+    let mut work = BfgsWork::new(dim, 8);
     let [
         grad,
-        mut dgrad,
-        mut hess_dgrad,
+        dgrad,
+        hess_dgrad,
         mut xi,
         mut new_pos,
-        hess_grad,
-        mut up_xi,
-        mut up_hd,
-        mut up_w,
-    ] = work.split::<9>();
+        scaled_a,
+        scaled_b,
+        scaled_c,
+    ] = work.split::<8>();
     let mut inv_hessian = PackedSym::identity(dim);
-    // `fac` of the update pending in `up_*`
-    let mut pending: Option<f64> = None;
 
     let mut fp = ff.energy(pos);
     calc_grad(ff, pos, grad, scaling);
@@ -1001,7 +656,6 @@ pub(crate) fn minimize_bfgs_impl(
             if endless {
                 // bad direction: restart from steepest descent
                 inv_hessian.reset_identity();
-                pending = None;
                 for (x, g) in xi.iter_mut().zip(grad.iter()) {
                     *x = -g;
                 }
@@ -1042,7 +696,6 @@ pub(crate) fn minimize_bfgs_impl(
                 initial_lambda = 1.0;
                 calc_grad(ff, pos, grad, scaling);
                 inv_hessian.reset_identity();
-                pending = None;
                 for (x, g) in xi.iter_mut().zip(grad.iter()) {
                     *x = -g;
                 }
@@ -1090,67 +743,15 @@ pub(crate) fn minimize_bfgs_impl(
         if iter == max_iters {
             break;
         }
-        if hessian_pass == HessianPass::RdkitOrder {
-            // `up_*` and `hess_grad` serve as scratch; nothing stays pending
-            rdkit_order_direction(
-                &mut inv_hessian,
-                [&*grad, &*xi],
-                dgrad,
-                hess_dgrad,
-                [&mut *up_xi, &mut *up_hd, &mut *up_w],
-                new_pos,
-            );
-            std::mem::swap(&mut xi, &mut new_pos);
-            continue;
-        }
-        // apply the previous update; `H·dgrad` and `H·grad` in the same sweep
-        let upd = pending.map(|fac| Update {
-            xi: up_xi,
-            hd: up_hd,
-            w: up_w,
-            fac,
-        });
-        fused_pass(
+        // the new direction goes into `new_pos`, free until the next line search
+        rdkit_order_direction(
             &mut inv_hessian,
-            upd.as_ref(),
+            [&*grad, &*xi],
             dgrad,
-            grad,
             hess_dgrad,
-            hess_grad,
+            [&mut *scaled_a, &mut *scaled_b, &mut *scaled_c],
+            new_pos,
         );
-        let (mut fac, mut fae, mut sum_dgrad, mut sum_xi) = (0.0, 0.0, 0.0, 0.0);
-        for i in 0..dim {
-            fac += dgrad[i] * xi[i];
-            fae += dgrad[i] * hess_dgrad[i];
-            sum_dgrad += dgrad[i] * dgrad[i];
-            sum_xi += xi[i] * xi[i];
-        }
-        // New direction `-H'·grad` into `new_pos` (free until the next line
-        // search) for the updated `H' = H + xi·wᵀ − fac·hd·xiᵀ` (see
-        // [`Update`]): `H'·grad = H·grad + (w·grad)·xi − fac·(xi·grad)·hd`.
-        if fac > (EPS * sum_dgrad * sum_xi).sqrt() {
-            fac = 1.0 / fac;
-            let fw = fac + fae * fac * fac;
-            let (mut wg, mut xg) = (0.0, 0.0);
-            for i in 0..dim {
-                dgrad[i] = fw * xi[i] - fac * hess_dgrad[i];
-                wg += dgrad[i] * grad[i];
-                xg += xi[i] * grad[i];
-            }
-            let fx = fac * xg;
-            for i in 0..dim {
-                new_pos[i] = -(hess_grad[i] + wg * xi[i] - fx * hess_dgrad[i]);
-            }
-            std::mem::swap(&mut xi, &mut up_xi);
-            std::mem::swap(&mut hess_dgrad, &mut up_hd);
-            std::mem::swap(&mut dgrad, &mut up_w);
-            pending = Some(fac);
-        } else {
-            for (d, hg) in new_pos.iter_mut().zip(hess_grad.iter()) {
-                *d = -hg;
-            }
-            pending = None;
-        }
         std::mem::swap(&mut xi, &mut new_pos);
     }
     MinimizeResult {
@@ -1406,34 +1007,37 @@ pub(crate) fn minimize_lbfgs_impl(
 mod tests {
     use super::super::*;
     use super::{
-        PackedSym, Update, V4, fused_pass, linear_search, packed_pass_lanes, rdkit_order_direction,
+        PackedSym, UpdateVecs, V4, linear_search, packed_pass, packed_pass_lanes,
+        rdkit_order_direction,
     };
     use crate::ff::{Contrib, ContribForceField};
 
     #[test]
     fn inverse_hessian_materializes_on_update() {
         let mut h = PackedSym::identity(3);
-        let a = [1.0, 2.0, 3.0];
-        let b = [4.0, 5.0, 6.0];
-        let (mut oa, mut ob) = ([0.0; 3], [0.0; 3]);
-        fused_pass(&mut h, None, &a, &b, &mut oa, &mut ob);
+        let v = [4.0, 5.0, 6.0];
+        let mut out = [0.0; 3];
+        packed_pass::<false>(&mut h, None, &v, &mut out);
         assert!(h.a.is_empty());
-        assert_eq!((oa, ob), (a, b));
+        assert_eq!(out, v);
 
-        let update = Update {
-            xi: &[1.0, 0.0, 0.0],
-            hd: &[0.0; 3],
-            w: &[1.0, 0.0, 0.0],
-            fac: 1.0,
+        let (e, z) = ([1.0, 0.0, 0.0], [0.0; 3]);
+        let update = UpdateVecs {
+            xi: &e,
+            hdgrad: &z,
+            dgrad: &z,
+            pxi: &e,
+            hdg: &z,
+            dgs: &z,
         };
-        fused_pass(&mut h, Some(&update), &a, &b, &mut oa, &mut ob);
-        assert_eq!((oa, ob), ([2.0, 2.0, 3.0], [8.0, 5.0, 6.0]));
+        packed_pass::<false>(&mut h, Some(&update), &v, &mut out);
+        assert_eq!(out, [8.0, 5.0, 6.0]);
 
         h.reset_identity();
-        fused_pass(&mut h, None, &a, &b, &mut oa, &mut ob);
-        assert_eq!((oa, ob), (a, b));
-        fused_pass(&mut h, Some(&update), &a, &b, &mut oa, &mut ob);
-        assert_eq!((oa, ob), ([2.0, 2.0, 3.0], [8.0, 5.0, 6.0]));
+        packed_pass::<false>(&mut h, None, &v, &mut out);
+        assert_eq!(out, v);
+        packed_pass::<false>(&mut h, Some(&update), &v, &mut out);
+        assert_eq!(out, [8.0, 5.0, 6.0]);
     }
 
     /// The inverse Hessian update and new direction with the loops of RDKit

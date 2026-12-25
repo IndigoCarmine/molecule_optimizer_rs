@@ -2,7 +2,8 @@
 //!
 //! Port of OpenMOPAC `setup_nhco` and the corresponding energy term in
 //! `compfg.F90` (Apache-2.0, Copyright 2021 Virginia Polytechnic Institute
-//! and State University). Like there, the groups are searched at every
+//! and State University, see `LICENSE-MOPAC.txt`). Modified: rewritten in
+//! Rust as a force-field term. As in MOPAC, the groups are searched at every
 //! evaluation: a bond that is stretched in the start structure can come into
 //! range during an optimization. The energy has a step where a distance
 //! crosses its limit, as MOPAC's.

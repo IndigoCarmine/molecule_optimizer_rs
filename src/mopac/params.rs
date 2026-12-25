@@ -3,7 +3,9 @@
 //! The parameters (`data/mopac/am1.tsv`) and the way the derived quantities
 //! are obtained follow OpenMOPAC `parameters_for_AM1_C.F90` and
 //! `calpar.F90` (Apache-2.0, Copyright 2021 Virginia Polytechnic Institute
-//! and State University).
+//! and State University, see `LICENSE-MOPAC.txt`). Modified: rewritten in
+//! Rust; only AM1 and the elements in the table, whose values were extracted
+//! with `tools/extract_am1_params.py`.
 
 use std::sync::OnceLock;
 

@@ -4,6 +4,10 @@
 //! `fock1.F90` and others; Apache-2.0, Copyright 2021 Virginia Polytechnic
 //! Institute and State University, see `LICENSE-MOPAC.txt`) as the reference
 //! for conventions and details.
+//!
+//! Not from MOPAC: how the SCF converges (optimal damping, then DIIS), the
+//! check of the solution for a saddle point and the way down from there, and
+//! the second-order (Newton) SCF for the cases where the others fail.
 
 use super::integrals::{Multipoles, NPAIR, Overlaps, PairTerms, pair, pair_terms};
 use super::num::{Dual, Real};

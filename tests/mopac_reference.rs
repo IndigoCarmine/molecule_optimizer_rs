@@ -155,13 +155,14 @@ fn optimizations() {
     assert!(bad.is_empty(), "{bad:?}");
 }
 
-/// Distorted structures from `tools/mopac_fuzz` (`--seed 1`) for which DIIS
-/// from the start ends in an excited state, 40 to 100 kcal/mol too high, or
-/// does not converge. `HEAT` is OpenMOPAC's, with the peptide correction.
+/// Distorted structures from `tools/mopac_fuzz`: five (`--seed 1`) for which
+/// DIIS from the start ends in an excited state, 40 to 100 kcal/mol too high,
+/// or does not converge, and one (`--seed 501`) for which the SCF converges
+/// to a saddle point, 23 kcal/mol too high. `HEAT` is OpenMOPAC's, with the peptide correction.
 #[test]
 fn scf_finds_the_ground_state() {
     let mols = read_sdf_lenient(include_str!("data/mopac/scf.sdf"));
-    assert_eq!(mols.len(), 5);
+    assert_eq!(mols.len(), 6);
     let am1 = Am1Builder {
         peptide_correction: true,
         ..Default::default()

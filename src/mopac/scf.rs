@@ -10,7 +10,7 @@ use super::num::{Dual, Real};
 use super::params::{BOHR, EV_KCAL, Element, am1};
 use crate::core::element;
 use crate::error::{Error, Result};
-use nalgebra::DMatrix;
+use nalgebra::{DMatrix, DMatrixView};
 use rayon::prelude::*;
 
 /// SCF settings.
@@ -20,7 +20,8 @@ pub struct ScfOptions {
     pub tolerance: f64,
     /// Iteration limit of each attempt. When it is reached the calculation
     /// is repeated from the density of lowest energy, then from the atomic
-    /// densities with a level shift.
+    /// densities with a level shift, finally with second-order steps from
+    /// the density of lowest energy.
     pub max_iters: usize,
 }
 
@@ -51,6 +52,14 @@ const STABILITY_ITERS: usize = 30;
 const STABILITY_RESIDUAL: f64 = 0.3;
 /// Largest number of saddle points left in one calculation.
 const MAX_ESCAPES: usize = 4;
+
+/// First trust radius of the second-order SCF (length of the rotations in rad,
+/// weighted with the square roots of the orbital energy differences in eV).
+const NEWTON_RADIUS: f64 = 1.0;
+/// Limit for the products with the orbital Hessian per Newton step.
+const NEWTON_PRODUCTS: usize = 50;
+/// Smallest orbital energy difference (eV) in its preconditioner.
+const MIN_GAP: f64 = 1.0;
 
 /// Molecule-specific tables of the Hamiltonian.
 pub(crate) struct Hamiltonian {
@@ -314,15 +323,17 @@ impl Hamiltonian {
         };
         let mut best = None;
         run.descend(starts, &mut best);
-        // The solution can still be a saddle point, e.g. if the density has a
-        // symmetry that the ground state lacks: go down from there.
+        run.leave_saddles(&mut best);
+        // No solution, or only one above a density met on the way: second-order
+        // steps from that density.
         for _ in 0..MAX_ESCAPES {
-            let Some(p) = best.as_ref().and_then(|s| run.below_saddle(s)) else {
+            let Some((lowest, p)) = run.lowest.clone() else {
                 break;
             };
-            if !run.descend(LEVEL_SHIFTS.iter().map(|&s| (p.clone(), s)), &mut best) {
+            if is_settled(&best, lowest) || !replace_if_lower(&mut best, run.newton(&p)) {
                 break;
             }
+            run.leave_saddles(&mut best);
         }
         let iterations = run.iterations;
         if let Some(s) = best {
@@ -338,7 +349,11 @@ impl Hamiltonian {
     }
 
     fn density(&self, f: DMatrix<f64>) -> DMatrix<f64> {
-        let (_, orbitals) = sorted_eigen(f);
+        self.closed_shells(&sorted_eigen(f).1)
+    }
+
+    /// Density with the first `nocc` orbitals doubly occupied.
+    fn closed_shells(&self, orbitals: &DMatrix<f64>) -> DMatrix<f64> {
         let c = orbitals.columns(0, self.nocc);
         let mut p = DMatrix::zeros(self.norb, self.norb);
         p.gemm(2.0, &c, &c.transpose(), 0.0);
@@ -460,6 +475,23 @@ fn packed(p: &DMatrix<f64>, o: usize, n: usize) -> [f64; NPAIR] {
     q
 }
 
+/// Whether `best` is a solution not above the energy `lowest` (eV).
+fn is_settled(best: &Option<Solution>, lowest: f64) -> bool {
+    best.as_ref()
+        .is_some_and(|b| b.electronic <= lowest + ENERGY_NOISE)
+}
+
+/// Puts `solution` into `best` if it is lower, and tells whether it was.
+fn replace_if_lower(best: &mut Option<Solution>, solution: Option<Solution>) -> bool {
+    let lower = solution
+        .as_ref()
+        .is_some_and(|s| best.as_ref().is_none_or(|b| s.electronic < b.electronic));
+    if lower {
+        *best = solution;
+    }
+    lower
+}
+
 /// The SCF runs at one geometry.
 struct Scf<'a> {
     hamiltonian: &'a Hamiltonian,
@@ -474,38 +506,117 @@ struct Scf<'a> {
 
 impl Scf<'_> {
     /// SCF runs from the densities `starts` (with level shifts) until the
-    /// solution is not above any density met on the way. Puts a solution
-    /// lower than `best` there and tells whether there was one.
+    /// solution is not above any density met on the way, and puts the
+    /// solution into `best` if it is lower. Tells whether there was one.
     fn descend(
         &mut self,
         starts: impl Iterator<Item = (DMatrix<f64>, f64)>,
         best: &mut Option<Solution>,
     ) -> bool {
         let mut improved = false;
-        'starts: for (mut p, shift) in starts {
+        for (mut p, shift) in starts {
             for diis_start in DIIS_START {
                 let solution = self.attempt(p, shift, diis_start);
+                improved |= replace_if_lower(best, solution);
                 let Some((lowest, density)) = &self.lowest else {
-                    continue 'starts;
+                    break;
                 };
-                if let Some(s) = solution
-                    && best.as_ref().is_none_or(|b| s.electronic < b.electronic)
-                {
-                    *best = Some(s);
-                    improved = true;
-                }
                 // A solution above a density met on the way is an excited
                 // state or a saddle point: go down from that density.
-                if best
-                    .as_ref()
-                    .is_some_and(|b| b.electronic <= lowest + ENERGY_NOISE)
-                {
-                    break 'starts;
+                if is_settled(best, *lowest) {
+                    return improved;
                 }
                 p = density.clone();
             }
         }
         improved
+    }
+
+    /// As long as `best` is a saddle point: goes down from there. That can be
+    /// the case e.g. if the density has a symmetry that the ground state lacks.
+    fn leave_saddles(&mut self, best: &mut Option<Solution>) {
+        for _ in 0..MAX_ESCAPES {
+            let Some(p) = best.as_ref().and_then(|s| self.below_saddle(s)) else {
+                break;
+            };
+            if !self.descend(LEVEL_SHIFTS.iter().map(|&s| (p.clone(), s)), best) {
+                break;
+            }
+        }
+    }
+
+    /// Second-order SCF from the density `p`: Newton steps in the rotations
+    /// between occupied and virtual orbitals, with a trust radius, so the
+    /// energy goes down in every step. For energy surfaces so flat in some
+    /// direction that DIIS is caught where the error is small but not zero,
+    /// and damping hardly moves.
+    fn newton(&mut self, p: &DMatrix<f64>) -> Option<Solution> {
+        let (norb, nocc) = (self.hamiltonian.norb, self.hamiltonian.nocc);
+        let nvirt = norb - nocc;
+        // natural orbitals, the occupied ones first
+        let (_, mut c) = sorted_eigen(-p);
+        let (mut f, mut energy) = self.fock(&self.hamiltonian.closed_shells(&c));
+        self.iterations += 1;
+        let mut radius = NEWTON_RADIUS;
+        for _ in 0..self.opts.max_iters {
+            // canonical orbitals within the two subspaces
+            let mut energies = Vec::with_capacity(norb);
+            for (first, n) in [(0, nocc), (nocc, nvirt)] {
+                let sub = c.columns(first, n).into_owned();
+                let (e, u) = sorted_eigen(sub.transpose() * &f * &sub);
+                energies.extend(e);
+                c.columns_mut(first, n).copy_from(&(sub * u));
+            }
+            let p = self.hamiltonian.closed_shells(&c);
+            let fp = &f * &p;
+            let error = (&fp - fp.transpose()).amax();
+            if error < self.opts.tolerance {
+                return Some(Solution {
+                    density: p,
+                    orbital_energies: energies,
+                    orbitals: c,
+                    electronic: energy,
+                    core: 0.0,
+                    iterations: self.iterations,
+                });
+            }
+            let (occ, virt) = c.columns_range_pair(..nocc, nocc..);
+            let gradient = virt.transpose() * &f * occ;
+            let hessian = OrbitalHessian::new(self, &c, &energies);
+            loop {
+                let (x, predicted, products) = hessian.trust_region_step(&gradient, radius);
+                self.iterations += products + 1;
+                // [C_o + C_v x, C_v - C_o x^T] orthonormalized
+                let mut trial = c.clone();
+                trial.columns_mut(0, nocc).gemm(1.0, &virt, &x, 1.0);
+                trial
+                    .columns_mut(nocc, nvirt)
+                    .gemm(-1.0, &occ, &x.transpose(), 1.0);
+                let trial = trial.qr().q();
+                let (ft, et) = self.fock(&self.hamiltonian.closed_shells(&trial));
+                let change = et - energy;
+                if !change.is_finite() {
+                    return None;
+                }
+                // changes at the rounding level tell nothing about the model
+                let small = predicted > -ENERGY_NOISE && change < ENERGY_NOISE;
+                let ratio = if small { 1.0 } else { change / predicted };
+                let length = hessian.length(&x);
+                if ratio < 0.25 {
+                    radius = 0.25 * length;
+                } else if ratio > 0.75 && length > 0.9 * radius {
+                    radius *= 2.0;
+                }
+                if ratio > 0.0 {
+                    (c, f, energy) = (trial, ft, et);
+                    break;
+                }
+                if radius < 1e-8 {
+                    return None;
+                }
+            }
+        }
+        None
     }
 
     /// Fock matrix and electronic energy (eV) of a density.
@@ -543,28 +654,16 @@ impl Scf<'_> {
     /// Rotation between occupied and virtual orbitals (virtual × occupied)
     /// with negative curvature of the energy; `None` if there is none.
     ///
-    /// Davidson's method for the lowest eigenvalue of the orbital Hessian of
-    /// closed shells, `(ε_a - ε_i) x_ai + (C_v^T G[δP(x)] C_o)_ai` (R. Seeger,
-    /// J. A. Pople, *J. Chem. Phys.* **66**, 3045 (1977)). It stops as soon as
-    /// the sign is clear, usually after a few products.
+    /// Davidson's method for the lowest eigenvalue of the orbital Hessian. It
+    /// stops as soon as the sign is clear, usually after a few products.
     fn unstable_rotation(&self, s: &Solution) -> Option<DMatrix<f64>> {
         let (norb, nocc) = (self.hamiltonian.norb, self.hamiltonian.nocc);
         let nvirt = norb - nocc;
         if nocc == 0 || nvirt == 0 {
             return None;
         }
-        let (occ, virt) = s.orbitals.columns_range_pair(..nocc, nocc..);
-        let gap = DMatrix::from_fn(nvirt, nocc, |a, i| {
-            s.orbital_energies[nocc + a] - s.orbital_energies[i]
-        });
-        let product = |x: &DMatrix<f64>| {
-            let half = virt * x * occ.transpose() * 2.0;
-            let dp = &half + half.transpose();
-            let mut g = DMatrix::zeros(norb, norb);
-            self.hamiltonian.one_center(&dp, &mut g);
-            self.hamiltonian.two_center(self.terms, &dp, &mut g);
-            virt.transpose() * g * occ + gap.component_mul(x)
-        };
+        let hessian = OrbitalHessian::new(self, &s.orbitals, &s.orbital_energies);
+        let gap = &hessian.gap;
         // Mostly the lowest excitations. The irregular factors (golden ratio
         // sequence) are for contributions of every symmetry.
         let mut k = 0.0;
@@ -586,7 +685,7 @@ impl Scf<'_> {
                 }
                 x /= len;
             }
-            ys.push(product(&x));
+            ys.push(hessian.product(&x));
             xs.push(x);
             let n = xs.len();
             let eig = DMatrix::from_fn(n, n, |i, j| 0.5 * (xs[i].dot(&ys[j]) + xs[j].dot(&ys[i])))
@@ -604,7 +703,7 @@ impl Scf<'_> {
             if residual.norm() < STABILITY_RESIDUAL * value.abs() || n == nocc * nvirt {
                 return (value < UNSTABLE).then_some(vector);
             }
-            x = residual.zip_map(&gap, |r, g| {
+            x = residual.zip_map(gap, |r, g| {
                 let d = g - value;
                 r / if d.abs() < 0.1 { 0.1 } else { d }
             });
@@ -674,6 +773,95 @@ impl Scf<'_> {
             p = self.hamiltonian.density(fx);
         }
         None
+    }
+}
+
+/// Second derivatives (a quarter of them, eV) of the energy of closed shells
+/// with respect to rotations `x` (virtual × occupied) between canonical
+/// orbitals: `(ε_a - ε_i) x_ai + (C_v^T G[δP(x)] C_o)_ai` (R. Seeger,
+/// J. A. Pople, *J. Chem. Phys.* **66**, 3045 (1977)).
+struct OrbitalHessian<'a> {
+    hamiltonian: &'a Hamiltonian,
+    terms: &'a [PairTerms<f64>],
+    occ: DMatrixView<'a, f64>,
+    virt: DMatrixView<'a, f64>,
+    /// `ε_a - ε_i`
+    gap: DMatrix<f64>,
+}
+
+impl<'a> OrbitalHessian<'a> {
+    /// `orbitals`: the occupied ones first, with their energies.
+    fn new(scf: &Scf<'a>, orbitals: &'a DMatrix<f64>, energies: &[f64]) -> Self {
+        let nocc = scf.hamiltonian.nocc;
+        let nvirt = energies.len() - nocc;
+        OrbitalHessian {
+            hamiltonian: scf.hamiltonian,
+            terms: scf.terms,
+            occ: orbitals.columns(0, nocc),
+            virt: orbitals.columns(nocc, nvirt),
+            gap: DMatrix::from_fn(nvirt, nocc, |a, i| energies[nocc + a] - energies[i]),
+        }
+    }
+
+    fn product(&self, x: &DMatrix<f64>) -> DMatrix<f64> {
+        let half = self.virt * x * self.occ.transpose() * 2.0;
+        let dp = &half + half.transpose();
+        let mut g = DMatrix::zeros(dp.nrows(), dp.ncols());
+        self.hamiltonian.one_center(&dp, &mut g);
+        self.hamiltonian.two_center(self.terms, &dp, &mut g);
+        self.virt.transpose() * g * self.occ + self.gap.component_mul(x)
+    }
+
+    /// Diagonal preconditioner.
+    fn scale(&self, x: &DMatrix<f64>) -> DMatrix<f64> {
+        x.zip_map(&self.gap, |x, g| x * g.max(MIN_GAP))
+    }
+
+    /// Length of a step in the metric of the preconditioner.
+    fn length(&self, x: &DMatrix<f64>) -> f64 {
+        x.dot(&self.scale(x)).sqrt()
+    }
+
+    /// Step for the gradient `g` within `radius`, the energy change (eV)
+    /// expected from it and the number of products: conjugate gradients that
+    /// end at the radius or along a direction of negative curvature
+    /// (T. Steihaug, *SIAM J. Numer. Anal.* **20**, 626 (1983)).
+    fn trust_region_step(&self, g: &DMatrix<f64>, radius: f64) -> (DMatrix<f64>, f64, usize) {
+        let precondition = |r: &DMatrix<f64>| r.zip_map(&self.gap, |r, g| r / g.max(MIN_GAP));
+        let mut x = DMatrix::zeros(g.nrows(), g.ncols());
+        let mut hx = x.clone();
+        let mut r = -g;
+        let mut z = precondition(&r);
+        let mut d = z.clone();
+        let mut rz = r.dot(&z);
+        // superlinear convergence of the Newton steps
+        let limit = g.norm() * g.norm().sqrt().min(0.1);
+        let mut products = 0;
+        while products < NEWTON_PRODUCTS && r.norm() > limit {
+            let hd = self.product(&d);
+            products += 1;
+            let curvature = d.dot(&hd);
+            let alpha = rz / curvature;
+            let next = &x + &d * alpha;
+            if curvature <= 0.0 || self.length(&next) >= radius {
+                // on to the radius along d
+                let md = self.scale(&d);
+                let (a, b, c) = (d.dot(&md), x.dot(&md), x.dot(&self.scale(&x)));
+                let t = (-b + (b * b + a * (radius * radius - c)).max(0.0).sqrt()) / a;
+                x += &d * t;
+                hx += hd * t;
+                break;
+            }
+            x = next;
+            hx += &hd * alpha;
+            r -= hd * alpha;
+            z = precondition(&r);
+            let new = r.dot(&z);
+            d = &z + d * (new / rz);
+            rz = new;
+        }
+        let change = 4.0 * (g.dot(&x) + 0.5 * x.dot(&hx));
+        (x, change, products)
     }
 }
 

@@ -390,44 +390,6 @@ pub fn distance_matrix(mol: &Molecule) -> Vec<f64> {
     res
 }
 
-/// `RingUtils::makeRingNeighborMap` (no size limits).
-pub fn ring_neighbor_map(rings: &[Vec<usize>]) -> Vec<Vec<usize>> {
-    let n = rings.len();
-    let mut map = vec![Vec::new(); n];
-    for i in 0..n {
-        for j in i + 1..n {
-            if rings[i].iter().any(|a| rings[j].contains(a)) {
-                map[i].push(j);
-                map[j].push(i);
-            }
-        }
-    }
-    map
-}
-
-/// `RingUtils::pickFusedRings`: preorder DFS over the ring neighbor map.
-pub fn pick_fused_rings(curr: usize, map: &[Vec<usize>], done: &mut [bool]) -> Vec<usize> {
-    let mut res = vec![curr];
-    done[curr] = true;
-    let mut stack: Vec<(usize, usize)> = vec![(curr, 0)];
-    while let Some(top) = stack.last_mut() {
-        let (ring, next) = *top;
-        if next == map[ring].len() {
-            stack.pop();
-            continue;
-        }
-        top.1 += 1;
-        let neigh = map[ring][next];
-        if done[neigh] {
-            continue;
-        }
-        done[neigh] = true;
-        res.push(neigh);
-        stack.push((neigh, 0));
-    }
-    res
-}
-
 /// `boost::minstd_rand` (RDKit's `rng_type`).
 #[derive(Debug, Clone)]
 pub struct MinStd {

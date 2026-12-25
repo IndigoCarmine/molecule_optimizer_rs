@@ -137,8 +137,49 @@ impl RingInfo {
     }
 }
 
+/// `RingUtils::findFusedRingSystems` (RDKit 2026.09.3): groups the rings
+/// (lists of atoms or of bonds) connected through shared members. Each system
+/// lists its rings in ascending order; the systems are ordered by their first
+/// ring.
+pub(crate) fn fused_ring_systems<R: AsRef<[usize]>>(rings: &[R]) -> Vec<Vec<usize>> {
+    fn root(parent: &mut [usize], mut r: usize) -> usize {
+        while parent[r] != r {
+            parent[r] = parent[parent[r]];
+            r = parent[r];
+        }
+        r
+    }
+    let mut parent: Vec<usize> = (0..rings.len()).collect();
+    let mut first_ring = std::collections::HashMap::new();
+    for (r, ring) in rings.iter().enumerate() {
+        for &member in ring.as_ref() {
+            let first = *first_ring.entry(member).or_insert(r);
+            let (a, b) = (root(&mut parent, r), root(&mut parent, first));
+            parent[a.max(b)] = a.min(b);
+        }
+    }
+    let mut system = vec![usize::MAX; rings.len()];
+    let mut res: Vec<Vec<usize>> = Vec::new();
+    for r in 0..rings.len() {
+        let k = root(&mut parent, r);
+        if system[k] == usize::MAX {
+            system[k] = res.len();
+            res.push(Vec::new());
+        }
+        res[system[k]].push(r);
+    }
+    res
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fused_ring_systems_are_sorted() {
+        // 0-2-1 is a chain (a traversal from 0 visits 2 before 1), 3 is alone
+        let rings = [vec![0, 1, 2], vec![5, 6, 7], vec![2, 3, 5], vec![8, 9, 10]];
+        assert_eq!(super::fused_ring_systems(&rings), [vec![0, 1, 2], vec![3]]);
+    }
+
     use super::*;
     use crate::core::{Atom, BondOrder};
 

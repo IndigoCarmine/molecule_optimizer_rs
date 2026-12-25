@@ -93,11 +93,13 @@ pub fn kekulized_copy(mol: &Molecule) -> Result<Molecule> {
 pub fn canonical_atom_ranks(mol: &Molecule) -> Vec<usize> {
     let mut stereo = mol.clone();
     stereo.rings();
-    if has_3d_coords(&stereo) {
+    let marks = if has_3d_coords(&stereo) {
         // changes only stereo tags: the ring info stays valid
-        legacy_stereo::assign_stereo_legacy_from_3d(&mut stereo);
-    }
-    canon::rank_fragment_atoms(&stereo, stereo.ring_info().expect("ring info"))
+        legacy_stereo::assign_from_3d(&mut stereo).1
+    } else {
+        Default::default()
+    };
+    canon::rank_fragment_atoms(&stereo, stereo.ring_info().expect("ring info"), &marks)
 }
 
 /// Kekulized copy exactly as RDKit's canonical `MolOps::Kekulize` produces

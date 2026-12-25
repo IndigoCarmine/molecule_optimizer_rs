@@ -1122,13 +1122,29 @@ fn chiral_tags_from_3d(mol: &Molecule) -> Vec<ChiralTag> {
 /// The coordinates are always treated as 3D. Existing chiral tags and bond
 /// stereo are replaced.
 pub fn assign_stereo_legacy_from_3d(mol: &mut Molecule) {
-    assign_stereo_legacy_from_3d_with_ranks(mol);
+    assign_from_3d(mol);
 }
 
 /// [`assign_stereo_legacy_from_3d`], also returning the `_CIPRank` values
 /// RDKit leaves on the atoms (`None` when RDKit's perception never needed
 /// to rank the atoms, i.e. there was nothing that could be stereogenic).
 pub fn assign_stereo_legacy_from_3d_with_ranks(mol: &mut Molecule) -> Option<Vec<u32>> {
+    assign_from_3d(mol).0
+}
+
+/// Results of RDKit's stereo perception that [`Molecule`] does not store but
+/// the canonical atom ranking ([`super::canon`]) uses.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct StereoMarks {
+    /// Double bonds that could have stereo but whose configuration cannot be
+    /// determined (`STEREOANY`), by bond.
+    pub any_bonds: Vec<bool>,
+    /// Ring-stereo centers (chiral tag and `_ringStereoAtoms`), by atom.
+    pub ring_stereo_atoms: Vec<bool>,
+}
+
+/// [`assign_stereo_legacy_from_3d_with_ranks`], also returning the marks.
+pub(crate) fn assign_from_3d(mol: &mut Molecule) -> (Option<Vec<u32>>, StereoMarks) {
     let ri_owned;
     let ri: &RingInfo = match mol.ring_info() {
         Some(r) => r,
@@ -1158,6 +1174,7 @@ pub fn assign_stereo_legacy_from_3d_with_ranks(mol: &mut Molecule) -> Option<Vec
     // cleanIt: drop chiral tags on atoms that are not stereocenters
     let final_ranks = ranks.clone().unwrap_or_default();
     let mut new_tags = st.tags.clone();
+    let mut ring_stereo_atoms = vec![false; n];
     if !final_ranks.is_empty() || n == 0 {
         let (possible, rsa) = st.find_chiral_atom_special_cases(&final_ranks);
         for atom in 0..n {
@@ -1167,6 +1184,8 @@ pub fn assign_stereo_legacy_from_3d_with_ranks(mol: &mut Molecule) -> Option<Vec
             {
                 new_tags[atom] = ChiralTag::Unspecified;
             }
+            ring_stereo_atoms[atom] =
+                new_tags[atom] != ChiralTag::Unspecified && rsa[atom].is_some();
         }
     } else {
         // no ranking was needed: nothing could be a stereocenter
@@ -1174,8 +1193,13 @@ pub fn assign_stereo_legacy_from_3d_with_ranks(mol: &mut Molecule) -> Option<Vec
             .iter_mut()
             .for_each(|t| *t = ChiralTag::Unspecified);
     }
-    // cleanIt: STEREOANY on double bonds to degree-one atoms is cleared (any
-    // STEREOANY is reported as no stereo anyway)
+    // cleanIt: STEREOANY on double bonds to degree-one atoms is cleared
+    let any_bonds = (0..nb)
+        .map(|b| {
+            let bond = mol.bond(b);
+            st.stereo[b] == St::Any && mol.degree(bond.begin) > 1 && mol.degree(bond.end) > 1
+        })
+        .collect();
     let stereo = st.stereo.clone();
     let stereo_atoms = st.stereo_atoms.clone();
 
@@ -1199,7 +1223,11 @@ pub fn assign_stereo_legacy_from_3d_with_ranks(mol: &mut Molecule) -> Option<Vec
             }
         }
     }
-    ranks
+    let marks = StereoMarks {
+        any_bonds,
+        ring_stereo_atoms,
+    };
+    (ranks, marks)
 }
 
 /// `_CIPRank` values RDKit's legacy `assignStereochemistry` leaves on the

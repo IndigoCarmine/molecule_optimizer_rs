@@ -2,7 +2,7 @@
 //! bounds).
 //!
 //! Port of RDKit `Code/GraphMol/DistGeomHelpers/BoundsMatrixBuilder.cpp`
-//! and `BoundsMatrixBuilderDetails.h` (UFF 1-2 distances; the MMFF variant
+//! and `BoundsMatrixBuilderDetails.h` as of RDKit 2026.09.3 (UFF 1-2 distances; the MMFF variant
 //! and the internal-coordinate embedding are not ported), plus
 //! `RDGeom::compute13Dist` / `compute14Dist*` from `Code/Geometry/Utils.h`.
 //! RDKit: Copyright (C) 2004-2026 Greg Landrum and other RDKit contributors,
@@ -67,10 +67,6 @@ impl TorsionValue {
 pub enum Type14 {
     InChain,
     InRing,
-    TwoInSameRing,
-    TwoInDiffRing,
-    ShareRingBond,
-    MacrocycleTwoInSameRing,
     MacrocycleAllInSameRing,
 }
 
@@ -85,7 +81,6 @@ pub struct Path14 {
     pub aid3: usize,
     pub aid4: usize,
     pub value: TorsionValue,
-    pub type14: Type14,
     pub ring_size: usize,
 }
 
@@ -474,7 +469,8 @@ fn atom_stereo(cx: &Ctx, b: usize, aid1: usize, aid4: usize) -> BondStereo {
     let st = bond.stereo;
     if st != BondStereo::None {
         if let Some((s0, s1)) = bond.stereo_atoms {
-            if (s0 != aid1) ^ (s1 != aid4) {
+            // (aid1, aid4) may be given in either order (rdkit/rdkit#9720)
+            if (s0 != aid1) ^ (s1 != aid4) || (s0 != aid4) ^ (s1 != aid1) {
                 return match st {
                     BondStereo::Cis => BondStereo::Trans,
                     BondStereo::Trans => BondStereo::Cis,
@@ -509,27 +505,8 @@ fn in_ring14_type(
     }
 }
 
-fn two_in_same_ring14_type(
-    cx: &Ctx,
-    b2: usize,
-    a1: usize,
-    a2: usize,
-    a3: usize,
-    a4: usize,
-    prefer_trans: bool,
-) -> TorsionValue {
-    let (h2, h3) = (cx.hyb(a2), cx.hyb(a3));
-    let st = atom_stereo(cx, b2, a1, a4);
-    let sp2 = h2 == Hybridization::SP2 && h3 == Hybridization::SP2;
-    if (prefer_trans && sp2 && st != BondStereo::Cis) || st == BondStereo::Trans {
-        TorsionValue::of(TorsionType::Trans)
-    } else if st == BondStereo::Cis {
-        TorsionValue::of(TorsionType::Cis)
-    } else if sp2 {
-        TorsionValue::of(TorsionType::CisTrans)
-    } else {
-        TorsionValue::of(TorsionType::Flexible)
-    }
+fn has_carbon_neighbor(cx: &Ctx, a: usize) -> bool {
+    cx.mol.neighbors(a).any(|n| cx.anum(n) == 6)
 }
 
 fn check_amide_ester14(cx: &Ctx, b1: usize, b3: usize, a2: usize, a3: usize, a4: usize) -> bool {
@@ -539,6 +516,8 @@ fn check_amide_ester14(cx: &Ctx, b1: usize, b3: usize, a2: usize, a3: usize, a4:
         && (n4 == 8 || n4 == 7)
         && cx.order(b1) == BondOrder::Single
         && (n2 == 8 || (n2 == 7 && cx.total_hs(a2) == 1))
+        // ureas, carbamates, ... are not amides (rdkit/rdkit#9730)
+        && (n2 == 8 || has_carbon_neighbor(cx, a3))
 }
 
 fn check_macrocycle_all_in_same_ring_amide_ester14(
@@ -549,7 +528,7 @@ fn check_macrocycle_all_in_same_ring_amide_ester14(
     a4: usize,
 ) -> bool {
     let (n2, n3) = (cx.anum(a2), cx.anum(a3));
-    if n3 != 6 {
+    if n3 != 6 || (n2 == 7 && !has_carbon_neighbor(cx, a3)) {
         return false;
     }
     if (n2 == 7 || n2 == 8) && cx.degree(a2) == 3 && cx.degree(a3) == 3 {
@@ -595,6 +574,7 @@ fn check_amide_ester15(cx: &Ctx, b1: usize, b3: usize, a2: usize, a3: usize) -> 
         && cx.anum(a3) == 6
         && cx.order(b3) == BondOrder::Single
         && is_carbonyl(cx, a3)
+        && (n2 == 8 || has_carbon_neighbor(cx, a3))
 }
 
 fn is_sec_amide_h(cx: &Ctx, h: usize, n: usize) -> bool {
@@ -665,57 +645,6 @@ fn chain14_type(
             TorsionValue::of(TorsionType::Flexible)
         }
         _ => TorsionValue::of(TorsionType::Flexible),
-    }
-}
-
-fn check_macrocycle_two_in_same_ring_amide_ester14(
-    cx: &Ctx,
-    b1: usize,
-    b3: usize,
-    a1: usize,
-    a2: usize,
-    a3: usize,
-    a4: usize,
-) -> bool {
-    let (n1, n2, n3, n4) = (cx.anum(a1), cx.anum(a2), cx.anum(a3), cx.anum(a4));
-    n1 != 1
-        && n3 == 6
-        && cx.order(b3) == BondOrder::Double
-        && (n4 == 8 || n4 == 7)
-        && cx.order(b1) == BondOrder::Single
-        && (n2 == 8 || n2 == 7)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn macro_two_in_same_ring14_type(
-    cx: &Ctx,
-    b1: usize,
-    b2: usize,
-    b3: usize,
-    a1: usize,
-    a2: usize,
-    a3: usize,
-    a4: usize,
-    use_mc: bool,
-) -> TorsionValue {
-    let st = atom_stereo(cx, b2, a1, a4);
-    if check_macrocycle_two_in_same_ring_amide_ester14(cx, b1, b3, a1, a2, a3, a4)
-        || check_macrocycle_two_in_same_ring_amide_ester14(cx, b3, b1, a4, a3, a2, a1)
-    {
-        return if use_mc {
-            TorsionValue::forced(TorsionType::Cis)
-        } else {
-            TorsionValue::of(TorsionType::CisTrans)
-        };
-    }
-    if st == BondStereo::Cis {
-        TorsionValue::of(TorsionType::Cis)
-    } else if st == BondStereo::Trans {
-        TorsionValue::of(TorsionType::Trans)
-    } else if cx.hyb(a2) == Hybridization::SP2 && cx.hyb(a3) == Hybridization::SP2 {
-        TorsionValue::of(TorsionType::CisTrans)
-    } else {
-        TorsionValue::of(TorsionType::Flexible)
     }
 }
 
@@ -839,41 +768,23 @@ struct Info14 {
     force_trans_amides: bool,
     use_macrocycle14config: bool,
     ring_size: usize,
-    prefer_trans: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn collect14(
+/// RDKit `_get14Config`: the torsion of the path (b1, b2, b3).
+fn get14_config(
     cx: &Ctx,
     b1: usize,
     b2: usize,
     b3: usize,
     ty: Type14,
-    acc: &mut ComputedData,
-    mmat: &BoundsMatrix,
-    dmat: &[f64],
+    acc: &ComputedData,
     info: Info14,
-    collected: &mut BTreeMap<usize, Vec<Bounds14>>,
-) {
+) -> Path14 {
     let a2 = acc.bond_adj.get(b1, b2) as usize;
     let a3 = acc.bond_adj.get(b2, b3) as usize;
     let a1 = cx.bond_other(b1, a2);
     let a4 = cx.bond_other(b3, a3);
-    let na = cx.na;
-    let pid = a1.min(a4) * na + a1.max(a4);
-    if acc.visited_bound(pid, DistType::D13) || dmat[a1.max(a4) * na + a1.min(a4)] < 2.9 {
-        return;
-    }
-    let (bl_u1, bl_u2, bl_u3) = (mmat.upper(a1, a2), mmat.upper(a2, a3), mmat.upper(a3, a4));
-    let (bl_l1, bl_l2, bl_l3) = (mmat.lower(a1, a2), mmat.lower(a2, a3), mmat.lower(a3, a4));
-    let ba12 = acc.bond_angles.get(b1, b2);
-    let ba23 = acc.bond_angles.get(b2, b3);
-    if ty != Type14::InChain
-        && (cx.mol.bond_between(a1, a3).is_some() || cx.mol.bond_between(a4, a2).is_some())
-    {
-        return;
-    }
-    let tv = match ty {
+    let value = match ty {
         Type14::InChain => chain14_type(cx, b1, b2, b3, a1, a2, a3, a4, info.force_trans_amides),
         Type14::InRing => in_ring14_type(cx, b2, a1, a2, a3, a4, info.ring_size),
         Type14::MacrocycleAllInSameRing => macro_all_in_same_ring14_type(
@@ -887,20 +798,36 @@ fn collect14(
             a4,
             info.use_macrocycle14config,
         ),
-        Type14::MacrocycleTwoInSameRing => macro_two_in_same_ring14_type(
-            cx,
-            b1,
-            b2,
-            b3,
-            a1,
-            a2,
-            a3,
-            a4,
-            info.use_macrocycle14config,
-        ),
-        Type14::ShareRingBond | Type14::TwoInDiffRing => in_ring14_type(cx, b2, a1, a2, a3, a4, 0),
-        Type14::TwoInSameRing => two_in_same_ring14_type(cx, b2, a1, a2, a3, a4, info.prefer_trans),
     };
+    Path14 {
+        bid1: b1,
+        bid2: b2,
+        bid3: b3,
+        aid1: a1,
+        aid2: a2,
+        aid3: a3,
+        aid4: a4,
+        value,
+        ring_size: info.ring_size,
+    }
+}
+
+/// RDKit `_collectBondsFrom14Path`: records `path` and the distance range it
+/// implies.
+fn collect14(
+    cx: &Ctx,
+    path: Path14,
+    acc: &mut ComputedData,
+    mmat: &BoundsMatrix,
+    collected: &mut BTreeMap<usize, Vec<Bounds14>>,
+) {
+    let (b1, b2, b3) = (path.bid1, path.bid2, path.bid3);
+    let (a1, a2, a3, a4) = (path.aid1, path.aid2, path.aid3, path.aid4);
+    let tv = path.value;
+    let (bl_u1, bl_u2, bl_u3) = (mmat.upper(a1, a2), mmat.upper(a2, a3), mmat.upper(a3, a4));
+    let (bl_l1, bl_l2, bl_l3) = (mmat.lower(a1, a2), mmat.lower(a2, a3), mmat.lower(a3, a4));
+    let ba12 = acc.bond_angles.get(b1, b2);
+    let ba23 = acc.bond_angles.get(b2, b3);
     let nb = cx.nb;
     let tol12 = scale_tol_large_sp2(cx, a1, a2, a3);
     let tol23 = scale_tol_large_sp2(cx, a2, a3, a4);
@@ -940,68 +867,112 @@ fn collect14(
         dl -= GEN_DIST_TOL;
         du += GEN_DIST_TOL;
     }
-    acc.paths14.push(Path14 {
-        bid1: b1,
-        bid2: b2,
-        bid3: b3,
-        aid1: a1,
-        aid2: a2,
-        aid3: a3,
-        aid4: a4,
-        value: tv,
-        type14: ty,
-        ring_size: info.ring_size,
-    });
+    let pid = uid2(a1, a4, cx.na);
+    acc.paths14.push(path);
     acc.visited14[pid] = true;
-    collected.entry(pid).or_default().push(Bounds14 {
-        lower: dl,
-        upper: du,
-        aid1: a1,
-        aid4: a4,
-    });
+    // in fused rings this need not be an actual 1-4 contact
+    if !acc.visited_bound(pid, DistType::D13)
+        && cx.mol.bond_between(a1, a3).is_none()
+        && cx.mol.bond_between(a4, a2).is_none()
+    {
+        collected.entry(pid).or_default().push(Bounds14 {
+            lower: dl,
+            upper: du,
+            aid1: a1,
+            aid4: a4,
+        });
+    }
 }
 
-fn record14_path(cx: &Ctx, b1: usize, b2: usize, b3: usize, acc: &mut ComputedData, rs: usize) {
+/// RDKit `_record14Path`: paths in rings with up to five atoms (no 1-4
+/// distance range, only used for the 1-5 bounds).
+fn record14_path(
+    cx: &Ctx,
+    b1: usize,
+    b2: usize,
+    b3: usize,
+    acc: &mut ComputedData,
+    rs: usize,
+) -> Path14 {
     let a2 = acc.bond_adj.get(b1, b2) as usize;
     let a3 = acc.bond_adj.get(b2, b3) as usize;
-    let a1 = cx.bond_other(b1, a2);
-    // NB: RDKit takes the other atom of bid2 here
-    let a4 = cx.bond_other(b2, a3);
     let value = if cx.hyb(a2) == Hybridization::SP2 && cx.hyb(a3) == Hybridization::SP2 {
         acc.cis_paths.insert(uid3(b1, b2, b3, cx.nb));
         TorsionValue::of(TorsionType::Cis)
     } else {
         TorsionValue::of(TorsionType::Flexible)
     };
-    acc.paths14.push(Path14 {
+    let path = Path14 {
         bid1: b1,
         bid2: b2,
         bid3: b3,
-        aid1: a1,
+        aid1: cx.bond_other(b1, a2),
         aid2: a2,
         aid3: a3,
-        aid4: a4,
+        aid4: cx.bond_other(b3, a3),
         value,
-        type14: Type14::InRing,
         ring_size: rs,
-    });
+    };
+    acc.paths14.push(path.clone());
+    path
+}
+
+/// RDKit `getConstrainedPaths` (rdkit/rdkit#9734): a cis / trans path fixes
+/// the other paths around the same bond. The substituent pair opposite to
+/// `path` has the same configuration, the two mixed pairs have the reverse.
+fn constrained_paths(cx: &Ctx, path: &Path14) -> Vec<Path14> {
+    let reversed = match path.value.kind {
+        TorsionType::Cis => TorsionType::Trans,
+        TorsionType::Trans => TorsionType::Cis,
+        _ => return Vec::new(),
+    };
+    let reversed = TorsionValue {
+        kind: reversed,
+        ..path.value
+    };
+    // first further bond of the atom, as (neighbor, bond)
+    let other = |a: usize, ex: usize| {
+        let mut bonds = cx.mol.atom_bonds(a).iter().copied();
+        bonds.find(|&(_, b)| b != ex && b != path.bid2)
+    };
+    let left = other(path.aid2, path.bid1);
+    let right = other(path.aid3, path.bid3);
+    let make = |(aid1, bid1), (aid4, bid3), value| Path14 {
+        bid1,
+        bid2: path.bid2,
+        bid3,
+        aid1,
+        aid2: path.aid2,
+        aid3: path.aid3,
+        aid4,
+        value,
+        ring_size: 0,
+    };
+    let mut out = Vec::with_capacity(3);
+    if let (Some(l), Some(r)) = (left, right) {
+        out.push(make(l, r, path.value));
+    }
+    if let Some(l) = left {
+        out.push(make(l, (path.aid4, path.bid3), reversed));
+    }
+    if let Some(r) = right {
+        out.push(make((path.aid1, path.bid1), r, reversed));
+    }
+    out
 }
 
 fn set14_bounds(
     cx: &Ctx,
     mmat: &mut BoundsMatrix,
     acc: &mut ComputedData,
-    dmat: &[f64],
     use_mc: bool,
     force_trans: bool,
 ) {
     let nb = cx.nb;
     let mut bond_rings = cx.ri.bond_rings.clone();
     bond_rings.sort_by_key(|r| std::cmp::Reverse(r.len()));
-    let mut bid_is_macrocycle: HashSet<usize> = HashSet::new();
-    let mut ring_bond_pairs = vec![false; nb * nb];
+    let mut macrocycle_bonds = vec![false; nb];
     let mut done_paths: HashSet<usize> = HashSet::new();
-    let mut cis_ring_bond_pairs = vec![false; nb * nb];
     let mut collected: BTreeMap<usize, Vec<Bounds14>> = BTreeMap::new();
     for bring in &bond_rings {
         let rs = bring.len();
@@ -1012,144 +983,62 @@ fn set14_bounds(
         for i in 0..rs {
             let bid2 = bring[i];
             let bid3 = bring[(i + 1) % rs];
-            let pid = uid2(bid1, bid2, nb);
-            let id = uid3(bid1, bid2, bid3, nb);
-            ring_bond_pairs[pid] = true;
-            done_paths.insert(id);
-            if rs > 5 {
-                if use_mc && rs >= MIN_MACROCYCLE_RING_SIZE {
-                    collect14(
-                        cx,
-                        bid1,
-                        bid2,
-                        bid3,
+            done_paths.insert(uid3(bid1, bid2, bid3, nb));
+            let path = if rs > 5 {
+                let is_macrocycle = rs >= MIN_MACROCYCLE_RING_SIZE;
+                macrocycle_bonds[bid2] = is_macrocycle;
+                let (ty, info) = if use_mc && is_macrocycle {
+                    (
                         Type14::MacrocycleAllInSameRing,
-                        acc,
-                        mmat,
-                        dmat,
                         Info14 {
                             use_macrocycle14config: use_mc,
                             ..Default::default()
                         },
-                        &mut collected,
-                    );
-                    bid_is_macrocycle.insert(bid2);
+                    )
                 } else {
-                    collect14(
-                        cx,
-                        bid1,
-                        bid2,
-                        bid3,
+                    (
                         Type14::InRing,
-                        acc,
-                        mmat,
-                        dmat,
                         Info14 {
                             ring_size: rs,
                             ..Default::default()
                         },
-                        &mut collected,
-                    );
-                    cis_ring_bond_pairs[pid] = rs <= 8;
-                }
+                    )
+                };
+                let path = get14_config(cx, bid1, bid2, bid3, ty, acc, info);
+                collect14(cx, path.clone(), acc, mmat, &mut collected);
+                path
             } else {
-                record14_path(cx, bid1, bid2, bid3, acc, rs);
-                cis_ring_bond_pairs[pid] = true;
+                record14_path(cx, bid1, bid2, bid3, acc, rs)
+            };
+            for p in constrained_paths(cx, &path) {
+                done_paths.insert(uid3(p.bid1, p.bid2, p.bid3, nb));
+                collect14(cx, p, acc, mmat, &mut collected);
             }
             bid1 = bid2;
         }
     }
     for (bid2, bond) in cx.mol.bonds().iter().enumerate() {
-        let (aid2, aid3) = (bond.begin, bond.end);
-        for &(_, bid1) in cx.mol.atom_bonds(aid2) {
+        let info = Info14 {
+            force_trans_amides: if macrocycle_bonds[bid2] {
+                use_mc
+            } else {
+                force_trans
+            },
+            ..Default::default()
+        };
+        for &(_, bid1) in cx.mol.atom_bonds(bond.begin) {
             if bid1 == bid2 {
                 continue;
             }
-            for &(_, bid3) in cx.mol.atom_bonds(aid3) {
-                if bid3 == bid2 {
+            for &(_, bid3) in cx.mol.atom_bonds(bond.end) {
+                if bid3 == bid2 || done_paths.contains(&uid3(bid1, bid2, bid3, nb)) {
                     continue;
                 }
-                let id = uid3(bid1, bid2, bid3, nb);
-                if done_paths.contains(&id) {
-                    continue;
-                }
-                let pid1 = uid2(bid1, bid2, nb);
-                let pid2 = uid2(bid2, bid3, nb);
-                let nr = |b: usize| cx.ri.num_bond_rings(b);
-                if ring_bond_pairs[pid1] || ring_bond_pairs[pid2] {
-                    if use_mc && bid_is_macrocycle.contains(&bid2) {
-                        collect14(
-                            cx,
-                            bid1,
-                            bid2,
-                            bid3,
-                            Type14::MacrocycleTwoInSameRing,
-                            acc,
-                            mmat,
-                            dmat,
-                            Info14::default(),
-                            &mut collected,
-                        );
-                    } else {
-                        let pt = cis_ring_bond_pairs[pid1] || cis_ring_bond_pairs[pid2];
-                        collect14(
-                            cx,
-                            bid1,
-                            bid2,
-                            bid3,
-                            Type14::TwoInSameRing,
-                            acc,
-                            mmat,
-                            dmat,
-                            Info14 {
-                                prefer_trans: pt,
-                                ..Default::default()
-                            },
-                            &mut collected,
-                        );
-                    }
-                } else if (nr(bid1) > 0 && nr(bid2) > 0) || (nr(bid2) > 0 && nr(bid3) > 0) {
-                    collect14(
-                        cx,
-                        bid1,
-                        bid2,
-                        bid3,
-                        Type14::TwoInDiffRing,
-                        acc,
-                        mmat,
-                        dmat,
-                        Info14::default(),
-                        &mut collected,
-                    );
-                } else if nr(bid2) > 0 {
-                    collect14(
-                        cx,
-                        bid1,
-                        bid2,
-                        bid3,
-                        Type14::ShareRingBond,
-                        acc,
-                        mmat,
-                        dmat,
-                        Info14::default(),
-                        &mut collected,
-                    );
-                } else {
-                    collect14(
-                        cx,
-                        bid1,
-                        bid2,
-                        bid3,
-                        Type14::InChain,
-                        acc,
-                        mmat,
-                        dmat,
-                        Info14 {
-                            force_trans_amides: force_trans,
-                            ..Default::default()
-                        },
-                        &mut collected,
-                    );
+                let path = get14_config(cx, bid1, bid2, bid3, Type14::InChain, acc, info);
+                collect14(cx, path.clone(), acc, mmat, &mut collected);
+                for p in constrained_paths(cx, &path) {
+                    done_paths.insert(uid3(p.bid1, p.bid2, p.bid3, nb));
+                    collect14(cx, p, acc, mmat, &mut collected);
                 }
             }
         }
@@ -1306,7 +1195,7 @@ fn set_lower_bound_vdw(cx: &Ctx, mmat: &mut BoundsMatrix, dmat: &[f64]) {
     let npt = cx.na;
     let mut h_donor = vec![false; npt];
     let mut acceptor = vec![false; npt];
-    for i in 1..npt {
+    for i in 0..npt {
         let ai = cx.anum(i);
         let vw1 = element(ai).r_vdw;
         if ai == 1 && cx.mol.neighbors(i).any(|n| matches!(cx.anum(n), 7 | 8)) {
@@ -1387,7 +1276,6 @@ pub fn set_topol_bounds(
                 &cx,
                 mmat,
                 &mut acc,
-                &dmat,
                 opts.use_macrocycle14config,
                 opts.force_trans_amides,
             );

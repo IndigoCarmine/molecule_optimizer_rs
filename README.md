@@ -25,7 +25,7 @@ Random molecules: `tools/rdkit_fuzz` generates random SMILES, embeds them with R
 
 2D depictions are compared coordinate by coordinate (1e-6 Å). Where a layout step has a geometric tie, such as equal gaps around an atom, the choice comes down to the last bit of the platform math library's `sin`/`cos`/`acos`/`atan2`, as it does in RDKit itself, so a small fraction of molecules get a different but equally valid layout (with the current reference, RDKit 2026.09.3 generated on Linux: 12 of 1462 test depictions on Linux).
 
-Ring order follows RDKit 2026.09.3, which sorts the rings by size and then by atom indices (rdkit/rdkit#9839); MMFF aromaticity and 2D depiction depend on that order. The ring and depiction references were regenerated with RDKit 2026.09.3; the other references were generated with 2026.09.1.
+Ring order follows RDKit 2026.09.3, which sorts the rings by size and then by atom indices (rdkit/rdkit#9839); MMFF aromaticity and 2D depiction depend on that order. The distance bounds and the embedding checks also follow 2026.09.3, which changed the 1-4 distances (rdkit/rdkit#9720, #9730, #9734), the hydrogen-bond lower bounds of atom 0 (#9870), the center-in-volume test (#9801) and the gradient of the 6-fold ETKDG torsion term (#9699). On x86-64 Linux, ETKDGv3 embeddings of random molecules equal RDKit's bit for bit (except with non-tetrahedral stereo centers, which are not ported). The ring, depiction, bounds, embedding and conformer-search references were generated with RDKit 2026.09.3; the other references with 2026.09.1.
 
 ## GAFF
 

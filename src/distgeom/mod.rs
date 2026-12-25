@@ -1,6 +1,7 @@
 //! Distance geometry and ETKDG conformer embedding – a port of RDKit
 //! `Code/DistGeom`, `Code/GraphMol/DistGeomHelpers` and
-//! `Code/GraphMol/ForceFieldHelpers/CrystalFF` (RDKit 2026.09.1,
+//! `Code/GraphMol/ForceFieldHelpers/CrystalFF` (RDKit 2026.09.1, with the
+//! bounds matrix, embedding checks and 6-fold torsion gradient of 2026.09.3;
 //! BSD-3-Clause, Copyright (C) 2004-2026 Greg Landrum, Sereina Riniker and
 //! other RDKit contributors).
 //!

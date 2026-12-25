@@ -15,6 +15,11 @@ Stages (default: all):
     bounds      tests/data/etkdg/bounds.json (GetMoleculeBoundsMatrix)
     embed       tests/data/etkdg/embed_seed42.json (EmbedMolecule, ETKDGv3,
                 randomSeed=42, plus onlyInitialEmbedding coordinates)
+    exact       tests/data/etkdg/embed_exact.json (EmbedMolecule, ETKDGv3,
+                randomSeed=42, for the random molecules of embed_exact.sdf);
+                run it on x86-64 Linux: the last bits of the bounds, and so
+                all digits after a few hundred minimizer steps, depend on the
+                math library
     confsearch  tests/data/etkdg/confsearch.json (EmbedMultipleConfs +
                 MMFFOptimizeMoleculeConfs global minimum)
 
@@ -299,6 +304,17 @@ def stage_embed(mols):
     write_json("embed_seed42.json", out)
 
 
+def stage_exact(_mols):
+    out = {}
+    for m in Chem.SDMolSupplier(os.path.join(OUT, "embed_exact.sdf"), removeHs=False):
+        ps = rdDistGeom.ETKDGv3()
+        ps.randomSeed = 42
+        if rdDistGeom.EmbedMolecule(m, ps) < 0:
+            raise RuntimeError("embedding failed: " + m.GetProp("_Name"))
+        out[m.GetProp("_Name")] = coords(m)
+    write_json("embed_exact.json", out)
+
+
 def stage_confsearch(mols):
     out = {}
     byname = {m.GetProp("_Name"): m for m in mols}
@@ -330,7 +346,7 @@ def stage_confsearch(mols):
 
 def main():
     print("RDKit", rdBase.rdkitVersion)
-    stages = sys.argv[1:] or ["molecules", "stereo", "smarts", "torsions", "bounds", "embed", "confsearch"]
+    stages = sys.argv[1:] or ["molecules", "stereo", "smarts", "torsions", "bounds", "embed", "exact", "confsearch"]
     if "molecules" in stages:
         stage_molecules()
     mols = load_molecules()

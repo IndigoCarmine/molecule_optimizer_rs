@@ -568,6 +568,20 @@ impl ForceField for ContribForceField {
             e
         }
     }
+    fn gradient(&self, pos: &[f64], grad: &mut [f64]) {
+        if self.parallel() {
+            self.energy_grad(pos, grad);
+            return;
+        }
+        // the same additions as in `energy_grad` (see `Contrib::energy_grad`)
+        grad[..self.n_points * self.dim].fill(0.0);
+        for c in &self.contribs {
+            c.grad(pos, grad);
+        }
+        for &f in &self.fixed {
+            grad[self.dim * f..self.dim * (f + 1)].fill(0.0);
+        }
+    }
     fn energy_breakdown(&self, pos: &[f64]) -> Vec<(String, f64)> {
         let mut out: Vec<(String, f64)> = Vec::new();
         for c in &self.contribs {

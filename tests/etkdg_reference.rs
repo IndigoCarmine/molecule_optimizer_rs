@@ -242,3 +242,27 @@ fn seed_parity_report() {
     let (ok, n) = counts["initial"];
     assert_eq!(ok, n, "initial coordinates differ from RDKit");
 }
+
+/// Embeddings of random molecules equal RDKit's to the last digits, not only
+/// to a loose tolerance: the minimizations amplify a different summation
+/// order (e.g. in the BFGS update) to 0.1 Å or more for these molecules.
+/// Only where the reference was generated (x86-64 Linux): other math
+/// libraries already round the bounds differently.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+fn embeddings_equal_rdkit() {
+    let text = std::fs::read_to_string(format!("{DIR}/embed_exact.sdf")).unwrap();
+    let data = json("embed_exact.json");
+    let mols = io::molfile::read_sdf(&text).unwrap();
+    assert_eq!(mols.len(), data.as_object().unwrap().len());
+    for mol in &mols {
+        let expected = coords(&data[&mol.name]).unwrap();
+        let ours = Embedding::new(mol, &params("etkdgv3"))
+            .unwrap()
+            .embed_with_seed(42, StopAfter::default(), &mut NoObserver)
+            .unwrap()
+            .expect("embeds");
+        let dev = max_dev(&ours, &expected);
+        assert!(dev < 1e-10, "{}: max dev {dev:.2e}", mol.name);
+    }
+}

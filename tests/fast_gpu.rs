@@ -6,18 +6,22 @@
 mod common;
 
 use common::water::{BondedWater, WaterFf, water_box};
-use molecule_optimizer_rs::core::{Molecule, UnitCell};
+use molecule_optimizer_rs::core::{Atom, BondOrder, Molecule, UnitCell};
 use molecule_optimizer_rs::fast::approx::build_approx_nonbonded;
 use molecule_optimizer_rs::fast::backend::{NonbondedBackend, NonbondedEnergy};
 use molecule_optimizer_rs::fast::gpu::{
-    GpuBatch, GpuContext, GpuFft3d, WgpuNonbonded, build_gpu_nonbonded, enumerate_adapters,
+    GpuBatch, GpuContext, GpuFft3d, GpuMinimizeOptions, GpuMinimizer, WgpuNonbonded,
+    build_gpu_nonbonded, enumerate_adapters,
 };
-use molecule_optimizer_rs::fast::{ApproxOptions, Electrostatics, VdwModifier};
-use molecule_optimizer_rs::ff::ForceField;
+use molecule_optimizer_rs::fast::{
+    ApproxOptions, Electrostatics, FastBuilder, FastOptions, VdwModifier,
+};
+use molecule_optimizer_rs::ff::gaff::{GaffBuilder, GaffVariant};
 use molecule_optimizer_rs::ff::mmff::{
     DielectricModel, MmffBuilder, MmffMolProperties, MmffVariant,
 };
 use molecule_optimizer_rs::ff::uff::UffBuilder;
+use molecule_optimizer_rs::ff::{Constraint, ForceField};
 use molecule_optimizer_rs::io::molfile::read_sdf_lenient;
 use molecule_optimizer_rs::optim::{Algorithm, MinimizeOptions, NoObserver, minimize};
 use rand::{Rng, SeedableRng};
@@ -822,4 +826,120 @@ fn fast_builder_gpu_matches_cpu_approximate() {
         rc.energy, rc.iterations, rg.energy, rg.iterations
     );
     assert!((rc.energy - rg.energy).abs() < 1e-3 * rc.energy.abs().max(1.0));
+}
+
+/// Conformer batches of all molecules of the benchmark set: every structure
+/// converges, most to the minimum the CPU finds from the same start.
+#[test]
+fn gpu_minimizer_matches_cpu_minima() {
+    let ctx = gpu_or_skip!();
+    let gpu = GpuMinimizer::new(ctx);
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/benches/data/set/initial.sdf");
+    let mols = read_sdf_lenient(&std::fs::read_to_string(path).unwrap());
+    let mols: Vec<Molecule> = mols.into_iter().map(|m| m.unwrap()).collect();
+    let mmff = FastBuilder::new(MmffBuilder::default(), FastOptions::exact());
+    let uff = FastBuilder::new(UffBuilder::default(), FastOptions::exact());
+    let mut rng = ChaCha8Rng::seed_from_u64(5);
+    let gaff = |m: &Molecule| {
+        let p = MmffMolProperties::new(m, MmffVariant::Mmff94)?;
+        let b = GaffBuilder::new(GaffVariant::Gaff2).with_charges(p.partial_charges().to_vec());
+        FastBuilder::new(b, FastOptions::exact()).build_fast(m, &[])
+    };
+    for (kind, percent) in [("MMFF", 90), ("UFF", 90), ("GAFF", 85)] {
+        let ffs: Vec<_> = mols
+            .iter()
+            .filter_map(|m| {
+                let f = match kind {
+                    "MMFF" => mmff.build_fast(m, &[]),
+                    "UFF" => uff.build_fast(m, &[]),
+                    _ => gaff(m),
+                };
+                Some((f.ok()?, m.flat_coords()))
+            })
+            .collect();
+        let starts: Vec<Vec<f64>> = (0..3 * ffs.len())
+            .map(|k| {
+                let p = &ffs[k % ffs.len()].1;
+                p.iter().map(|x| x + rng.gen_range(-0.1..0.1)).collect()
+            })
+            .collect();
+        let sys: Vec<_> = starts
+            .iter()
+            .enumerate()
+            .map(|(k, p)| (&ffs[k % ffs.len()].0, p.as_slice()))
+            .collect();
+        let opts = GpuMinimizeOptions::default();
+        let res = gpu.minimize(&sys, &opts).unwrap();
+        assert_eq!(res.len(), sys.len());
+        let cpu = MinimizeOptions {
+            max_iters: 2000,
+            ..Default::default()
+        };
+        let mut same = 0;
+        for ((ff, p), r) in sys.iter().zip(&res) {
+            assert!(r.converged && r.grad_max < 0.03, "{}", r.grad_max);
+            let mut q = p.to_vec();
+            let e = minimize(*ff, &mut q, &cpu, &mut NoObserver).energy;
+            same += usize::from((r.energy - e).abs() < 0.01);
+        }
+        eprintln!("{kind}: {same} of {} in the CPU's minimum", res.len());
+        assert!(
+            100 * same > percent * res.len(),
+            "{kind}: {same} of {}",
+            res.len()
+        );
+    }
+}
+
+#[test]
+fn gpu_minimizer_limits_and_errors() {
+    let ctx = gpu_or_skip!();
+    let gpu = GpuMinimizer::new(ctx);
+    let mol = molecule_optimizer_rs::io::read_file(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/examples/data/paracetamol.mol"
+    ))
+    .unwrap()
+    .remove(0);
+    let p = mol.flat_coords();
+    let fb = FastBuilder::new(MmffBuilder::default(), FastOptions::exact());
+    let ff = fb.build_fast(&mol, &[]).unwrap();
+    let opts = GpuMinimizeOptions::default();
+    assert!(gpu.minimize(&[], &opts).unwrap().is_empty());
+    let short = GpuMinimizeOptions {
+        max_iters: 3,
+        ..Default::default()
+    };
+    for r in gpu
+        .minimize(&vec![(&ff, p.as_slice()); 50], &short)
+        .unwrap()
+    {
+        assert!(!r.converged && r.iterations == 3);
+        assert!(r.energy < ff.energy(&p));
+    }
+    // wrong length, constraints, other force field kind
+    assert!(gpu.minimize(&[(&ff, &p[3..])], &opts).is_err());
+    let fixed = fb.build_fast(&mol, &[Constraint::Fixed { i: 0 }]).unwrap();
+    assert!(gpu.minimize(&[(&fixed, &p)], &opts).is_err());
+    let uff = FastBuilder::new(UffBuilder::default(), FastOptions::exact());
+    let uff = uff.build_fast(&mol, &[]).unwrap();
+    assert!(gpu.minimize(&[(&ff, &p), (&uff, &p)], &opts).is_err());
+    // a molecule without angles goes with UFF and with GAFF
+    let mut cl2 = Molecule::new();
+    for x in [0.0, 2.2] {
+        cl2.add_atom(Atom::new(17), [x, 0.0, 0.0]);
+    }
+    cl2.add_bond(0, 1, BondOrder::Single);
+    let c = cl2.flat_coords();
+    let gaff = FastBuilder::new(GaffBuilder::default(), FastOptions::exact());
+    let small = gaff.build_fast(&cl2, &[]).unwrap();
+    let gaff = gaff.build_fast(&mol, &[]).unwrap();
+    for other in [&uff, &gaff] {
+        for r in gpu
+            .minimize(&[(&small, &c), (other, &p), (&small, &c)], &opts)
+            .unwrap()
+        {
+            assert!(r.converged);
+        }
+    }
 }

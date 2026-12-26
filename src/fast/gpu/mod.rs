@@ -1,5 +1,5 @@
 //! GPU backend (wgpu + WGSL; Vulkan / Metal / DX12) for the approximate
-//! nonbonded mode (feature `gpu`).
+//! nonbonded mode (feature `gpu`), and batch minimization.
 //!
 //! * [`GpuContext`]: adapter / device selection ([`GpuContext::new_blocking`]
 //!   prefers discrete, then integrated GPUs, then software adapters).
@@ -16,6 +16,8 @@
 //!   [`crate::fast::FastOptions::gpu`] selects it in [`crate::fast::FastBuilder`].
 //! * [`GpuBatch`]: many independent small systems (conformers, different
 //!   molecules) per dispatch.
+//! * [`GpuMinimizer`]: whole minimizations of many small molecules (exact
+//!   mode: all pairs), with the BFGS steps on the GPU.
 //! * [`GpuFft3d`]: the WGSL Stockham FFT used by PME (radix 2, 3, 4, 5, 7,
 //!   8, 9), standalone.
 //!
@@ -41,6 +43,7 @@ mod batch;
 mod context;
 mod engine;
 mod fft;
+mod minimize;
 mod nonbonded;
 mod pme;
 mod util;
@@ -48,5 +51,6 @@ mod util;
 pub use batch::GpuBatch;
 pub use context::{GpuContext, GpuContextOptions, enumerate_adapters};
 pub use fft::GpuFft3d;
+pub use minimize::{GpuMinimizeOptions, GpuMinimized, GpuMinimizer};
 pub(crate) use nonbonded::build_gpu_nonbonded_with;
 pub use nonbonded::{WgpuNonbonded, build_gpu_nonbonded};

@@ -24,7 +24,8 @@ Much of this crate is a Rust port of code from two open-source projects. It is a
 - **Force fields**: UFF, MMFF94 / MMFF94s and GAFF (1.81, 2.11, 2.2.30) with analytic gradients, energy breakdown by term, distance / angle / dihedral / position constraints, and user-defined terms (`ff::custom`).
 - **Semi-empirical QM** (`mopac`): AM1 heat of formation, analytic gradient, atomic charges, dipole and orbital energies for closed-shell molecules, usable everywhere a force field is.
 - **AM1-BCC charges** (`mopac::am1_bcc_charges`) for GAFF.
-- **Fast exact path**: `FastBuilder` compiles a force field into SIMD-friendly tables (AVX selected at runtime), giving the same energies as the reference path at lower cost; an optional approximate nonbonded mode (cutoffs, reaction field / PME) is available for large systems, with an optional GPU backend (`gpu` feature, wgpu).
+- **Fast exact path**: `FastBuilder` compiles a force field into SIMD-friendly tables (AVX selected at runtime), giving the same energies as the reference path at lower cost; an optional approximate nonbonded mode (cutoffs, reaction field / PME) is available for large systems.
+- **GPU** (optional `gpu` feature: Vulkan, Metal, DX12): whole minimizations of many small molecules, and the nonbonded terms of the approximate mode; see [GPU](#gpu-optional).
 - **MACE** (optional `mace` feature): the MACE machine-learned potential evaluated with libtorch through `tch`, usable wherever a force field is accepted.
 - **Minimization**: RDKit's BFGS (line search, gradient scaling and convergence criteria), L-BFGS for large systems, MOPAC's eigenvector following (EF) for expensive energy functions.
 - **Conformers**: ETKDG (v1/v2/v3) embedding, conformer search with pruning, relaxed coordinate scans.
@@ -58,7 +59,7 @@ let ff = builder.build(&mol, &[])?;
 - Atom types follow Table 1 and Fig. 1 of the paper; the types added later (`cz`, `ns`, `n7`, `c5`, ...) follow the descriptions in the parameter files and are used when the selected file has them.
 - Partial charges are supplied by the caller (the paper uses RESP or AM1-BCC charges; `mopac::am1_bcc_charges` computes the latter). Without charges there is no electrostatic term and `assign` reports a warning.
 - Bond and angle parameters missing from the table are estimated with the empirical rules of the paper (eqs. 3-6); torsions fall back to the entry of the equivalent paired types or of the basic types. `GaffAssignment` lists every such term.
-- 1-4 interactions are scaled by 1/2 (van der Waals) and 1/1.2 (electrostatics); there is no cutoff. `FastBuilder` works in exact mode; the approximate non-bonded mode and soft-core potentials do not support GAFF yet.
+- 1-4 interactions are scaled by 1/2 (van der Waals) and 1/1.2 (electrostatics); there is no cutoff. `FastBuilder` works in exact mode; the approximate non-bonded mode and soft-core potentials do not support GAFF yet. `GpuMinimizer` does (see [GPU](#gpu-optional)).
 
 ## AM1 (MOPAC)
 
@@ -113,6 +114,41 @@ let res = calc::optimize::optimize(&mol, &builder, &OptimizeOptions::default())?
 - Quick start: the `mace-download` feature lets the torch-sys build script download libtorch (CPU) into `target/`, so `cargo run --release --features mace-download --example mace_optimize` needs no `LIBTORCH` or `PATH` setup.
 - Random molecules: `tools/mace_fuzz` (the MACE counterpart of `tools/rdkit_fuzz`) minimizes random molecules with mace-torch + ASE and with this crate from the same start and compares single-point and minimized energies (`cd tools/mace_fuzz && uv run fuzz.py`).
 - Setup, file format and caveats: `docs/mace-notes.md`.
+
+## GPU (optional)
+
+With the `gpu` feature two calculations run on the GPU through wgpu (no CUDA needed). Everything else, including AM1, ETKDG and the default minimizers, runs on the CPU.
+
+- **Many small molecules**: `fast::gpu::GpuMinimizer` minimizes a batch of structures (conformers, libraries) with UFF, MMFF or GAFF, all pairs included. Energies, gradients and the BFGS steps stay on the GPU.
+- **Large systems**: `FastOptions::approximate().gpu(ctx)` evaluates the nonbonded terms on the GPU while the CPU does the bonded ones.
+
+```rust
+use molecule_optimizer_rs::fast::{FastBuilder, FastOptions, gpu::{GpuContext, GpuMinimizer}};
+use molecule_optimizer_rs::ff::mmff::MmffBuilder;
+
+let ff = FastBuilder::new(MmffBuilder::default(), FastOptions::exact()).build_fast(&mol, &[])?;
+let gpu = GpuMinimizer::new(&GpuContext::new_blocking()?);
+let starts: Vec<_> = conformers.iter().map(|c| (&ff, c.as_slice())).collect();   // flat coordinates
+let results = gpu.minimize(&starts, &Default::default())?;   // energies in f64, from the CPU
+```
+
+Minimization of random starts of the benchmark molecules, RTX 5070 Ti against `FastBuilder` + BFGS on 24 CPU threads:
+
+| Structures | Average atoms | MMFF: CPU | MMFF: GPU | | UFF: CPU | UFF: GPU | |
+|---|---|---|---|---|---|---|---|
+| 4,700 | 16 | 137 ms | 21 ms | 6.4x | 100 ms | 22 ms | 4.6x |
+| 6,000 | 39 | 1240 ms | 203 ms | 6.1x | 903 ms | 219 ms | 4.1x |
+| 1,440 | 67 | 1180 ms | 375 ms | 3.1x | 899 ms | 382 ms | 2.4x |
+
+GAFF2 with charges:
+
+| Structures | Average atoms | CPU | GPU | |
+|---|---|---|---|---|
+| 3,160 | 16 | 100 ms | 15 ms | 6.9x |
+| 4,000 | 39 | 1027 ms | 190 ms | 5.4x |
+| 960 | 67 | 990 ms | 301 ms | 3.3x |
+
+The GPU works in `f32` and takes another path than the CPU minimizers: some structures end in another minimum, higher or lower (4 to 8 % in tests on the benchmark molecules, more for large flexible ones). For RDKit's result, use the CPU. Constraints, fixed atoms and custom terms are not supported by `GpuMinimizer`.
 
 ## Usage
 

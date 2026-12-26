@@ -306,39 +306,39 @@ impl ExactNonbonded {
         out
     }
 
-    #[cfg(feature = "gpu")]
     pub(crate) fn is_mmff(&self) -> bool {
         self.mmff
     }
 
-    /// Calls `f(i, j, flag, parameters)` for every pair. MMFF: `R*`, well
-    /// depth and scaled charge product (each 0 if the pair lacks that part;
-    /// `R*` is then 1), `flag` = distance-dependent dielectric. UFF: `x_ij`,
-    /// well depth, cutoff.
-    #[cfg(feature = "gpu")]
-    pub(crate) fn for_each_pair(&self, mut f: impl FnMut(u32, u32, bool, [f64; 3])) {
-        for t in 0..self.j.len() {
-            let (p, fl) = (self.p[t] as usize, self.flags[t]);
-            let q = match &*self.params {
-                ParamTable::Uff(v) => [v[p][0], v[p][1], v[p][2]],
-                ParamTable::Mmff(v) => {
-                    let (rs, eps) = if fl & F_VDW != 0 {
-                        (v[p][0], v[p][1])
-                    } else {
-                        (1.0, 0.0)
-                    };
-                    let sc = if fl & F_14 != 0 { 0.75 } else { 1.0 };
-                    let qq = if fl & F_ELE != 0 {
-                        DIEL * sc * self.ct[t]
-                    } else {
-                        0.0
-                    };
-                    [rs, eps, qq]
-                }
-                ParamTable::Empty => continue,
-            };
-            f(self.i[t], self.j[t], fl & F_DIST != 0, q);
-        }
+    /// Pair `t`: atoms, flag and parameters. MMFF: `R*`, well depth and scaled
+    /// charge product (each 0 if the pair lacks that part; `R*` is then 1),
+    /// flag = distance-dependent dielectric. UFF: `x_ij`, well depth, cutoff.
+    pub(crate) fn pair_at(&self, t: usize) -> (u32, u32, bool, [f64; 3]) {
+        let (p, fl) = (self.p[t] as usize, self.flags[t]);
+        let q = match &*self.params {
+            ParamTable::Uff(v) => [v[p][0], v[p][1], v[p][2]],
+            ParamTable::Mmff(v) => {
+                let (rs, eps) = if fl & F_VDW != 0 {
+                    (v[p][0], v[p][1])
+                } else {
+                    (1.0, 0.0)
+                };
+                let sc = if fl & F_14 != 0 { 0.75 } else { 1.0 };
+                let qq = if fl & F_ELE != 0 {
+                    DIEL * sc * self.ct[t]
+                } else {
+                    0.0
+                };
+                [rs, eps, qq]
+            }
+            ParamTable::Empty => [1.0, 0.0, 0.0],
+        };
+        (self.i[t], self.j[t], fl & F_DIST != 0, q)
+    }
+
+    /// Number of pairs ([`ExactNonbonded::pair_at`]).
+    pub(crate) fn pair_count(&self) -> usize {
+        self.j.len()
     }
 
     /// `true` if any pair has a van der Waals / electrostatic part.

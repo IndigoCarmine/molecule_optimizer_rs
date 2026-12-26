@@ -40,8 +40,9 @@ use crate::distgeom::{EmbedParams, EtkdgGenerator};
 use crate::error::{Error, Result};
 #[cfg(feature = "gpu")]
 use crate::fast::{
-    FastBuilder,
-    gpu::{GpuMinimizer, run_chains},
+    FastBuilder, FastForceField,
+    aggregate::AggregateOptions,
+    gpu::{Aggregate, GpuMinimizer, run_chains},
 };
 use crate::ff::{ForceField, ForceFieldBuilder};
 use crate::optim::{self, IterationInfo, MinimizeOptions, MinimizeStatus};
@@ -691,6 +692,22 @@ pub(crate) fn finish(
     chains: Vec<Chain>,
     cancelled: bool,
 ) -> BasinHoppingResult {
+    let polish = |pos: &mut [f64]| {
+        let r = optim::minimize_with(ff, pos, &opts.minimize, false, &mut optim::NoObserver);
+        (r.energy, r.status)
+    };
+    finish_with(mol, moves, opts, chains, cancelled, &polish)
+}
+
+/// [`finish`] with the final minimization `polish` (energy, status).
+fn finish_with(
+    mol: &Molecule,
+    moves: &Moves,
+    opts: &BasinHoppingOptions,
+    chains: Vec<Chain>,
+    cancelled: bool,
+    polish: &(dyn Fn(&mut [f64]) -> (f64, MinimizeStatus) + Sync),
+) -> BasinHoppingResult {
     let mut out = BasinHoppingResult {
         cancelled,
         ..Default::default()
@@ -762,11 +779,8 @@ pub(crate) fn finish(
         .into_par_iter()
         .map(|mut m| {
             let mut pos = to_flat(&m.coords);
-            let r =
-                optim::minimize_with(ff, &mut pos, &opts.minimize, false, &mut optim::NoObserver);
+            (m.energy, m.status) = polish(&mut pos);
             m.coords = to_points(&pos);
-            m.energy = r.energy;
-            m.status = r.status;
             m
         })
         .collect();
@@ -822,8 +836,10 @@ fn quench(ff: &dyn ForceField, x: &mut [V3], opts: &BasinHoppingOptions) -> Opti
     ok.then_some(r.energy)
 }
 
+/// `quench` minimizes a structure in place and returns its energy, `None` if
+/// it failed.
 fn run_chain(
-    ff: &dyn ForceField,
+    quench: &dyn Fn(&mut [V3]) -> Option<f64>,
     moves: &Moves,
     opts: &BasinHoppingOptions,
     chain: usize,
@@ -848,7 +864,7 @@ fn run_chain(
         if hop > 0 {
             moves.propose(&cur, &d, &mut x);
         }
-        let e = quench(ff, &mut x, opts);
+        let e = quench(&mut x);
         let intact = e.is_some() && moves.intact(&cur, &x);
         if hop > 0 {
             n.hops += 1;
@@ -894,7 +910,7 @@ fn search(
         .par_iter()
         .enumerate()
         .with_max_len(1)
-        .map(|(c, x)| run_chain(&*ff, &moves, opts, c, x, job))
+        .map(|(c, x)| run_chain(&|x| quench(&*ff, x, opts), &moves, opts, c, x, job))
         .collect();
     let cancelled = job.is_some_and(|c| c.is_cancelled());
     Ok(finish(mol, &*ff, &moves, opts, chains, cancelled))
@@ -925,6 +941,57 @@ pub fn basin_hopping(
     search(mol, builder, opts, None)
 }
 
+/// Atoms from which the GPU works on one structure at a time.
+#[cfg(feature = "gpu")]
+const AGGREGATE: usize = 300;
+
+/// One chain after the other, every minimization with the whole GPU.
+#[cfg(feature = "gpu")]
+fn search_aggregate(
+    mol: &Molecule,
+    ff: &FastForceField,
+    moves: &Moves,
+    starts: &[Vec<V3>],
+    opts: &BasinHoppingOptions,
+    gpu: &GpuMinimizer,
+    job: Option<&Ctx>,
+) -> Result<BasinHoppingResult> {
+    let system = Aggregate::new(gpu, ff)?;
+    let coarse = AggregateOptions {
+        max_iters: opts.hop_max_iters,
+        grad_tol: opts.hop_grad_tol,
+        attempts: 1,
+        ..Default::default()
+    };
+    let quench = |x: &mut [V3]| {
+        let mut pos = to_flat(x);
+        let r = system.minimize(&mut pos, &coarse);
+        x.copy_from_slice(&to_points(&pos));
+        (r.converged && r.energy.is_finite()).then_some(r.energy)
+    };
+    let chains = starts
+        .iter()
+        .enumerate()
+        .map(|(c, x)| run_chain(&quench, moves, opts, c, x, job))
+        .collect();
+    let cancelled = job.is_some_and(|c| c.is_cancelled());
+    let fine = AggregateOptions {
+        max_iters: opts.minimize.max_iters,
+        attempts: 1,
+        ..Default::default()
+    };
+    let polish = |pos: &mut [f64]| {
+        let r = system.minimize(pos, &fine);
+        let status = if r.converged {
+            MinimizeStatus::Converged
+        } else {
+            MinimizeStatus::MaxIterations
+        };
+        (r.energy, status)
+    };
+    Ok(finish_with(mol, moves, opts, chains, cancelled, &polish))
+}
+
 #[cfg(feature = "gpu")]
 fn search_gpu<B: ForceFieldBuilder + 'static>(
     mol: &Molecule,
@@ -935,6 +1002,9 @@ fn search_gpu<B: ForceFieldBuilder + 'static>(
 ) -> Result<BasinHoppingResult> {
     let (moves, starts) = prepare(mol, opts)?;
     let ff = builder.build_fast(mol, &[])?;
+    if mol.num_atoms() >= AGGREGATE {
+        return search_aggregate(mol, &ff, &moves, &starts, opts, gpu, job);
+    }
     let chains = run_chains(gpu, &ff, &moves, opts, &starts, 0, |first, hops, low| {
         let Some(ctx) = job else { return true };
         let total = opts.num_chains * opts.num_hops;
@@ -953,7 +1023,11 @@ fn search_gpu<B: ForceFieldBuilder + 'static>(
 /// Basin hopping with whole chains on the GPU: UFF, MMFF and GAFF in the
 /// exact mode of [`FastBuilder`]. See [`basin_hopping`] for the rest.
 ///
-/// Worthwhile with hundreds of chains; the GPU is idle otherwise. The same
+/// Below 300 atoms all chains run at once, one per workgroup: worthwhile with
+/// hundreds of chains, the GPU is idle otherwise. Larger systems are done one
+/// chain after the other with
+/// [`GpuMinimizer::minimize_aggregate`], and the final minimization follows
+/// its convergence test instead of [`BasinHoppingOptions::minimize`]. The same
 /// seed gives the same result on the same device.
 ///
 /// ```no_run

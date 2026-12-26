@@ -15,15 +15,17 @@ use super::GpuContext;
 use super::util::{self, Bind, Const};
 use crate::error::{Error, Result};
 use crate::fast::FastForceField;
+pub(super) use crate::fast::source::{Form, Source, u};
 use crate::ff::ForceField;
-use crate::ff::gaff::{CoulombContrib, FourierTorsionContrib, HarmonicAngleContrib};
 use crate::optim::{MinimizeOptions, MinimizeStatus, NoObserver, minimize_with};
 use rayon::prelude::*;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 /// Force fields and optimizer, without entry point.
 const CORE: &str = include_str!("shaders/minimize.wgsl");
+/// Terms of the force fields.
+pub(super) const TERMS: &str = include_str!("shaders/terms.wgsl");
 const MAIN: &str = include_str!("shaders/minimize_main.wgsl");
 /// Invocations per workgroup (structure) for small and large molecules, and
 /// the number of atoms from which a molecule counts as large.
@@ -33,7 +35,7 @@ pub(super) const LARGE: usize = 30;
 /// and H y).
 pub(super) const NVEC: usize = 10;
 /// Most term kinds of a force field (MMFF; the others leave some empty).
-const NKIND: usize = 5;
+pub(super) const NKIND: usize = 5;
 /// Evaluations per submission (keeps each one far below driver time limits).
 const EVALS: u32 = 40;
 /// Buffer size at which a batch is split.
@@ -136,169 +138,9 @@ pub(super) struct Packed {
     pub(super) nslots: usize,
 }
 
-pub(super) fn u(x: usize) -> u32 {
-    u32::try_from(x).expect("GPU table exceeds u32")
-}
-
-/// Functional forms, one shader variant each.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Form {
-    Uff,
-    Mmff,
-    Gaff,
-}
-
-/// Terms of GAFF that have no table in the fast force field.
-#[derive(Default)]
-struct GaffTerms {
-    angles: [Vec<u32>; 3],
-    /// k, theta0
-    angle_par: [Vec<f64>; 2],
-    torsions: [Vec<u32>; 4],
-    /// k, cos(phase), periodicity
-    torsion_par: [Vec<f64>; 3],
-    /// Charge products.
-    coulomb: HashMap<(u32, u32), f64>,
-}
-
-/// Force field of one or more structures, ready to be packed.
-pub(super) struct Source<'a> {
-    ff: &'a FastForceField,
-    gaff: GaffTerms,
-    /// `None`: only bonds and Lennard-Jones pairs, which UFF and GAFF share.
-    pub(super) form: Option<Form>,
-}
-
-impl<'a> Source<'a> {
-    /// `None` if the force field has terms the shader does not know.
-    pub(super) fn new(ff: &'a FastForceField) -> Option<Source<'a>> {
-        let opaque = ff.exact_opaque()?;
-        let mut g = GaffTerms::default();
-        let mut known = true;
-        for c in &opaque {
-            c.visit_terms(&mut |a| {
-                if let Some(t) = a.and_then(|a| a.downcast_ref::<HarmonicAngleContrib>()) {
-                    for (v, i) in g.angles.iter_mut().zip(t.idx) {
-                        v.push(u(i));
-                    }
-                    g.angle_par[0].push(t.force_constant);
-                    g.angle_par[1].push(t.theta0);
-                } else if let Some(t) = a.and_then(|a| a.downcast_ref::<FourierTorsionContrib>()) {
-                    for (v, i) in g.torsions.iter_mut().zip(t.idx) {
-                        v.push(u(i));
-                    }
-                    g.torsion_par[0].push(t.force_constant);
-                    g.torsion_par[1].push(t.cos_phase);
-                    g.torsion_par[2].push(f64::from(t.periodicity));
-                } else if let Some(t) = a.and_then(|a| a.downcast_ref::<CoulombContrib>()) {
-                    let (i, j) = (u(t.idx1.min(t.idx2)), u(t.idx1.max(t.idx2)));
-                    *g.coulomb.entry((i, j)).or_default() += t.qq;
-                } else {
-                    known = false;
-                }
-            });
-        }
-        let b = ff.bonded();
-        let mmff = b.mmff_bonds.a.len() + b.mmff_angles.a.len() > 0
-            || ff.exact_nonbonded().is_some_and(|nb| nb.is_mmff());
-        let uff = b.uff_angles.a.len() + b.uff_torsions.a.len() + b.uff_inversions.a.len() > 0;
-        let form = match (mmff, uff, !opaque.is_empty()) {
-            (true, false, false) => Some(Form::Mmff),
-            (false, true, false) => Some(Form::Uff),
-            (false, false, true) => Some(Form::Gaff),
-            (false, false, false) => None,
-            _ => return None,
-        };
-        known.then_some(Source { ff, gaff: g, form })
-    }
-
-    /// Atoms and parameters of every term table, in the shader's order.
-    fn kinds(&self, form: Form) -> Vec<Kind<'_>> {
-        let b = self.ff.bonded();
-        let bonds = (
-            vec![&b.uff_bonds.a[..], &b.uff_bonds.b],
-            vec![&b.uff_bonds.r0[..], &b.uff_bonds.k],
-        );
-        match form {
-            Form::Mmff => {
-                let (s, a, t, o, d) = (
-                    &b.mmff_bonds,
-                    &b.mmff_angles,
-                    &b.mmff_stbn,
-                    &b.mmff_oops,
-                    &b.mmff_torsions,
-                );
-                vec![
-                    (vec![&s.a, &s.b], vec![&s.r0, &s.kb]),
-                    (vec![&a.a, &a.b, &a.c], vec![&a.theta0, &a.ka, &a.lin]),
-                    (
-                        vec![&t.a, &t.b, &t.c],
-                        vec![&t.r1, &t.r2, &t.theta0, &t.k1, &t.k2],
-                    ),
-                    (vec![&o.a, &o.b, &o.c, &o.d], vec![&o.koop]),
-                    (vec![&d.a, &d.b, &d.c, &d.d], vec![&d.v1, &d.v2, &d.v3]),
-                ]
-            }
-            Form::Uff => {
-                let (a, d, i) = (&b.uff_angles, &b.uff_torsions, &b.uff_inversions);
-                vec![
-                    bonds,
-                    (
-                        vec![&a.a, &a.b, &a.c],
-                        vec![&a.fc, &a.c0, &a.c1, &a.c2, &a.theta0, &a.ord],
-                    ),
-                    (
-                        vec![&d.a, &d.b, &d.c, &d.d],
-                        vec![&d.half_fc, &d.cos_term, &d.ord],
-                    ),
-                    (
-                        vec![&i.a, &i.b, &i.c, &i.d],
-                        vec![&i.fc, &i.c0, &i.c1, &i.c2],
-                    ),
-                ]
-            }
-            Form::Gaff => {
-                fn all<T>(v: &[Vec<T>]) -> Vec<&[T]> {
-                    v.iter().map(|x| &x[..]).collect()
-                }
-                let g = &self.gaff;
-                vec![
-                    bonds,
-                    (all(&g.angles), all(&g.angle_par)),
-                    (all(&g.torsions), all(&g.torsion_par)),
-                ]
-            }
-        }
-    }
-
-    /// Calls `f(i, j, flag, parameters)` for every nonbonded pair.
-    fn pairs(&self, form: Form, mut f: impl FnMut(u32, u32, bool, [f64; 3])) {
-        let nb = self.ff.exact_nonbonded();
-        if form != Form::Gaff {
-            if let Some(nb) = nb {
-                nb.for_each_pair(f);
-            }
-            return;
-        }
-        // one entry per pair with both of its parts
-        let mut charges: BTreeMap<_, _> = self.gaff.coulomb.iter().map(|(k, v)| (*k, *v)).collect();
-        if let Some(nb) = nb {
-            nb.for_each_pair(|i, j, _, [x, d, _]| {
-                let qq = charges.remove(&(i.min(j), i.max(j))).unwrap_or(0.0);
-                f(i, j, false, [x, d, qq]);
-            });
-        }
-        for ((i, j), qq) in charges {
-            f(i, j, false, [1.0, 0.0, qq]);
-        }
-    }
-}
-
-/// Atoms and parameters of one term table.
-type Kind<'a> = (Vec<&'a [u32]>, Vec<&'a [f64]>);
-
 impl Tables {
-    pub(super) fn pack(&mut self, src: &Source, form: Form) -> Packed {
+    /// Everything but the pair list; also returns the slots of every atom.
+    pub(super) fn pack_terms(&mut self, src: &Source, form: Form) -> (Packed, Vec<Vec<u32>>) {
         let n = src.ff.num_points();
         let hdr = self.idx.len();
         self.idx.resize(hdr + 4 + 6 * NKIND, 0);
@@ -330,14 +172,25 @@ impl Tables {
         }
         self.idx[hdr + 1] = u(self.idx.len());
         self.push_rows(&incident);
+        let packed = Packed {
+            hdr: u(hdr),
+            nslots,
+        };
+        (packed, incident)
+    }
+
+    pub(super) fn pack(&mut self, src: &Source, form: Form) -> Packed {
+        let n = src.ff.num_points();
+        let (packed, _) = self.pack_terms(src, form);
+        let hdr = packed.hdr as usize;
         // pair list, each pair in the rows of both atoms
         let mut rows: Vec<Vec<(u32, [f32; 3])>> = vec![Vec::new(); n];
-        src.pairs(form, |i, j, flag, p| {
+        for (i, j, flag, p) in src.pairs(form) {
             let p = p.map(|x| x as f32);
             let f = u32::from(flag) << 31;
             rows[i as usize].push((j | f, p));
             rows[j as usize].push((i | f, p));
-        });
+        }
         self.idx[hdr + 2] = u(self.idx.len());
         self.idx[hdr + 3] = u(self.par.len());
         let js: Vec<Vec<u32>> = rows
@@ -346,14 +199,11 @@ impl Tables {
             .collect();
         self.push_rows(&js);
         self.par.extend(rows.iter().flatten().flat_map(|x| x.1));
-        Packed {
-            hdr: u(hdr),
-            nslots,
-        }
+        packed
     }
 
     /// Row starts (absolute, `n + 1` of them) followed by the entries.
-    fn push_rows(&mut self, rows: &[Vec<u32>]) {
+    pub(super) fn push_rows(&mut self, rows: &[Vec<u32>]) {
         let mut at = self.idx.len() + rows.len() + 1;
         self.idx.push(u(at));
         for r in rows {
@@ -401,6 +251,8 @@ pub struct GpuMinimizer {
     pipes: Mutex<Pipes>,
     /// The same for basin hopping.
     pub(super) hop_pipes: Mutex<Pipes>,
+    /// The same for large aggregates.
+    pub(super) agg_pipes: Mutex<[Option<super::aggregate::Stages>; 3]>,
 }
 
 impl std::fmt::Debug for GpuMinimizer {
@@ -421,6 +273,7 @@ impl GpuMinimizer {
             ctx: ctx.clone(),
             pipes: Mutex::default(),
             hop_pipes: Mutex::default(),
+            agg_pipes: Mutex::default(),
         }
     }
 
@@ -451,7 +304,11 @@ impl GpuMinimizer {
                 ("STALLED", Const::U(STALLED)),
             ];
             c.extend(consts);
-            let m = util::module(&self.ctx, "minimize", &[&util::header(&c), CORE, main]);
+            let m = util::module(
+                &self.ctx,
+                "minimize",
+                &[&util::header(&c), TERMS, CORE, main],
+            );
             util::pipeline(&self.ctx, "minimize", &m, "main", &self.layout)
         })
     }

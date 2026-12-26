@@ -26,9 +26,17 @@ struct Params {
     // elements of `blk` and `red` per descent
     nblk: u32,
     nred: u32,
+    // position in `blk` of the lists of near pairs
+    lists: u32,
+    // descents side by side
+    lanes: u32,
+    near: f32,
+    // number of pair parameters
+    nkinds: u32,
+    // most near pairs of an atom
+    list: u32,
     pad0: u32,
     pad1: u32,
-    pad2: u32,
 }
 
 struct Ctl {
@@ -52,6 +60,16 @@ struct Ctl {
     // the update of this step is stored
     fresh: u32,
     max_step: f32,
+    // failed line searches since the last accepted step
+    stalls: u32,
+    // Å between near molecules; exact energy before, and how often it rose
+    near: f32,
+    ref_hi: i32,
+    ref_lo: i32,
+    rises: u32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
     a: array<f32, M>,
     c: array<f32, M>,
     // s_i . y_j, y_i . H y_j
@@ -75,11 +93,15 @@ const VH: u32 = 3u;
 const VS: u32 = 4u;
 const VY: u32 = 4u + M;
 const VZ: u32 = 4u + 2u * M;
-const NVEC: u32 = 4u + 3u * M;
+// gradient (and energy) of the far pairs at the last exact evaluation
+const VF: u32 = 4u + 3u * M;
+const NVEC: u32 = 5u + 3u * M;
 
 const WG: u32 = 64u;
 // atoms per workgroup in the pair loop, invocations per atom
 const ROWS: u32 = WG / SPLIT;
+// the same for the loop over near pairs
+const NEAR_ROWS: u32 = WG / NEAR_SPLIT;
 const ESCALE: f32 = 1048576.0;
 
 /// Coordinates relative to the first atom of the term: no digits are lost.
@@ -111,6 +133,10 @@ fn running() -> bool {
     return ctl[rep].status <= RUNNING;
 }
 
+fn unfinished() -> bool {
+    return running() || ctl[rep].status == WAITING;
+}
+
 struct Term {
     kind: u32,
     atoms: u32,
@@ -140,11 +166,25 @@ fn term_of(t0: u32) -> Term {
 @compute @workgroup_size(WG)
 fn bonded(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
     rep = id.z;
-    let t = term_of(id.x + id.y * nw.x * WG);
-    if (t.na == 0u || !running()) {
+    if (running()) {
+        bonded_term(id.x + id.y * nw.x * WG, half(other()));
+    }
+}
+
+/// The same for the current structure.
+@compute @workgroup_size(WG)
+fn bonded_cur(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
+    rep = id.z;
+    if (unfinished()) {
+        bonded_term(id.x + id.y * nw.x * WG, half(ctl[rep].cur));
+    }
+}
+
+fn bonded_term(i: u32, x: u32) {
+    let t = term_of(i);
+    if (t.na == 0u) {
         return;
     }
-    let x = half(other());
     origin = pos[x + idx[t.atoms]].xyz;
     var e: f32;
     if (MMFF) {
@@ -165,92 +205,282 @@ fn pair_id(i: u32, j: u32) -> u32 {
 var<workgroup> w4: array<vec4<f32>, WG>;
 var<workgroup> w5: array<vec2<f32>, WG>;
 
+/// List of the near pairs of an atom: their number, then `j << 16 | pair id`.
+fn list_of(i: u32) -> u32 {
+    return P.lists + (rep * P.n + i) * (P.list + 1u);
+}
+
+/// Structure of the last exact evaluation.
+fn base() -> u32 {
+    return (2u * P.lanes + rep) * P.n;
+}
+
+/// Adds the bonded terms to the pair sum `g` (w: energy) of atom `i`, stores
+/// the gradient in half `h`; the energy as an integer (differences are
+/// exact), slope and largest component.
+fn finish_atom(i: u32, h: u32, g0: vec4<f32>) -> vec4<f32> {
+    var g = g0;
+    for (var s = idx[P.inc + i]; s < idx[P.inc + i + 1u]; s++) {
+        g += slots[rep * 2u * P.nslots + idx[s]];
+    }
+    vecs[row(h) + i] = vec4<f32>(g.xyz, 0.0);
+    let e = i32(round(clamp(g.w, -2000.0, 2000.0) * ESCALE));
+    let a = abs(g.xyz);
+    return vec4<f32>(f32(e >> 16u), f32(e & 0xffff), dot(g.xyz, vecs[row(VP) + i].xyz), max(a.x, max(a.y, a.z)));
+}
+
+/// Trial structure: near pairs, and the far pairs with the forces they had at
+/// the last exact evaluation.
 @compute @workgroup_size(WG)
 fn atoms(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
     rep = wid.z;
-    let i = wid.x * ROWS + lid / SPLIT;
-    let part = lid % SPLIT;
+    let i = wid.x * NEAR_ROWS + lid / NEAR_SPLIT;
+    let part = lid % NEAR_SPLIT;
     let live = i < P.n && running();
     let x = half(other());
     var g = vec4<f32>(0.0);
     if (live) {
         let at = pos[x + i].xyz;
         let unit = ctl[rep].unit;
-        let n = P.n;
-        let ids = P.ids + i * (P.stride >> 1u);
+        let l = list_of(i);
+        let end = l + 1u + bitcast<u32>(blk[l]);
         let kinds = P.kinds;
-        for (var w = part; 2u * w < n; w += SPLIT) {
+        for (var w = l + 1u + part; w < end; w += NEAR_SPLIT) {
+            let v = bitcast<u32>(blk[w]);
+            let d = vec3<f32>(at - pos[x + (v >> 16u)].xyz) * unit;
+            let q = vecs[kinds + (v & 0xffffu)];
+            let f = pair(dot(d, d), q.xyz, q.w != 0.0);
+            g += vec4<f32>(f.y * d, 0.5 * f.x);
+        }
+    }
+    w4[lid] = g;
+    workgroupBarrier();
+    var r = vec4<f32>(0.0);
+    if (part == 0u && live) {
+        for (var k = 1u; k < NEAR_SPLIT; k++) {
+            g += w4[lid + k];
+        }
+        let far = vecs[row(VF) + i];
+        let d = vec3<f32>(pos[x + i].xyz - pos[base() + i].xyz) * ctl[rep].unit;
+        r = finish_atom(i, other(), g + far + vec4<f32>(0.0, 0.0, 0.0, dot(far.xyz, d)));
+    }
+    workgroupBarrier();
+    w4[lid] = r;
+    workgroupBarrier();
+    if (lid == 0u) {
+        for (var k = NEAR_SPLIT; k < WG; k += NEAR_SPLIT) {
+            r = vec4<f32>(r.xyz + w4[k].xyz, max(r.w, w4[k].w));
+        }
+        red[rep * P.nred + wid.x] = r;
+    }
+}
+
+var<workgroup> w_count: array<u32, WG>;
+
+/// Box around block `b`: lowest and highest corner.
+fn corners(b: u32) -> u32 {
+    return P.kinds + P.nkinds + 2u * (rep * P.nblocks + b);
+}
+
+@compute @workgroup_size(WG)
+fn boxes(@builtin(global_invocation_id) id: vec3<u32>) {
+    rep = id.z;
+    if (id.x >= P.nblocks || !unfinished()) {
+        return;
+    }
+    let b = P.blocks + 3u * id.x;
+    let list = idx[b];
+    let na = idx[b + 1u];
+    let x = half(ctl[rep].cur);
+    var lo = pos[x + idx[list]].xyz;
+    var hi = lo;
+    for (var k = 1u; k < na; k++) {
+        let p = pos[x + idx[list + k]].xyz;
+        lo = min(lo, p);
+        hi = max(hi, p);
+    }
+    // (f32 is precise enough for a selection)
+    vecs[corners(id.x)] = vec4<f32>(vec3<f32>(lo) * ctl[rep].unit, 0.0);
+    vecs[corners(id.x) + 1u] = vec4<f32>(vec3<f32>(hi) * ctl[rep].unit, 0.0);
+}
+
+/// Whether the gap between the boxes of block `lo`..`hi` and of atom `j` is
+/// small. Whole molecules are near or far, because the forces of parts with a
+/// charge change too much; and atoms in contact are always near.
+fn is_near(lo: vec3<f32>, hi: vec3<f32>, j: u32) -> bool {
+    let c = corners(idx[P.place + 2u * j]);
+    let d = max(max(vecs[c].xyz - hi, lo - vecs[c + 1u].xyz), vec3<f32>(0.0));
+    return dot(d, d) < ctl[rep].near * ctl[rep].near;
+}
+
+/// Current structure with all pairs; makes the lists of near pairs. Pairs
+/// that do not fit a list count as far.
+@compute @workgroup_size(WG)
+fn exact(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+    rep = wid.z;
+    let i = wid.x;
+    let live = i < P.n && unfinished();
+    let x = half(ctl[rep].cur);
+    let unit = ctl[rep].unit;
+    let ids = P.ids + i * (P.stride >> 1u);
+    let l = list_of(i);
+    var count = 0u;
+    let own = corners(idx[P.place + 2u * i]);
+    let lo = vecs[own].xyz;
+    let hi = vecs[own + 1u].xyz;
+    if (live) {
+        for (var w = lid; 2u * w < P.n; w += WG) {
+            let word = idx[ids + w];
+            for (var h = 0u; h < 2u; h++) {
+                if (((word >> (16u * h)) & 0xffffu) != 0u) {
+                    count += u32(is_near(lo, hi, 2u * w + h));
+                }
+            }
+        }
+    }
+    w_count[lid] = count;
+    workgroupBarrier();
+    var near = vec4<f32>(0.0);
+    var far = vec4<f32>(0.0);
+    if (live) {
+        var to = 0u;
+        for (var k = 0u; k < lid; k++) {
+            to += w_count[k];
+        }
+        let at = pos[x + i].xyz;
+        for (var w = lid; 2u * w < P.n; w += WG) {
             let word = idx[ids + w];
             for (var h = 0u; h < 2u; h++) {
                 let k = (word >> (16u * h)) & 0xffffu;
                 if (k == 0u) {
                     continue;
                 }
-                let d = vec3<f32>(at - pos[x + 2u * w + h].xyz) * unit;
-                let q = vecs[kinds + k];
-                let v = pair(dot(d, d), q.xyz, q.w != 0.0);
-                g += vec4<f32>(v.y * d, 0.5 * v.x);
+                let j = 2u * w + h;
+                let d = vec3<f32>(at - pos[x + j].xyz) * unit;
+                let q = vecs[P.kinds + k];
+                let r2 = dot(d, d);
+                let f = pair(r2, q.xyz, q.w != 0.0);
+                let v = vec4<f32>(f.y * d, 0.5 * f.x);
+                if (to < P.list && is_near(lo, hi, j)) {
+                    near += v;
+                    blk[l + 1u + to] = bitcast<f32>((j << 16u) | k);
+                    to++;
+                } else {
+                    far += v;
+                }
             }
         }
     }
-    w4[lid] = g;
+    w4[lid] = near;
+    w_far[lid] = far;
     workgroupBarrier();
-    // sums of the atom, first invocation of each
-    if (part == 0u) {
-        w5[lid] = vec2<f32>(0.0);
-        w5[lid + 1u] = vec2<f32>(0.0);
-        if (live) {
-            for (var k = 1u; k < SPLIT; k++) {
-                g += w4[lid + k];
-            }
-            for (var s = idx[P.inc + i]; s < idx[P.inc + i + 1u]; s++) {
-                g += slots[rep * 2u * P.nslots + idx[s]];
-            }
-            vecs[row(other()) + i] = vec4<f32>(g.xyz, 0.0);
-            // energy as an integer: differences are exact
-            let e = i32(round(clamp(g.w, -2000.0, 2000.0) * ESCALE));
-            let a = abs(g.xyz);
-            w5[lid] = vec2<f32>(f32(e >> 16u), f32(e & 0xffff));
-            w5[lid + 1u] = vec2<f32>(dot(g.xyz, vecs[row(VP) + i].xyz), max(a.x, max(a.y, a.z)));
+    if (lid != 0u) {
+        return;
+    }
+    var r = vec4<f32>(0.0);
+    if (live) {
+        for (var k = 1u; k < WG; k++) {
+            near += w4[k];
+            far += w_far[k];
+            count += w_count[k];
+        }
+        blk[l] = bitcast<f32>(min(count, P.list));
+        vecs[row(VF) + i] = far;
+        pos[base() + i] = pos[x + i];
+        let before = vecs[row(ctl[rep].cur) + i];
+        r = finish_atom(i, ctl[rep].cur, near + far);
+        // the update of this step keeps its difference of gradients
+        let o = row(other()) + i;
+        vecs[o] += vecs[row(ctl[rep].cur) + i] - before;
+        if (count > P.list) {
+            r.w = 1e35;
         }
     }
-    workgroupBarrier();
-    if (lid == 0u) {
-        var r = vec4<f32>(0.0);
-        for (var k = 0u; k < WG; k += SPLIT) {
-            r = vec4<f32>(r.xy + w5[k], r.z + w5[k + 1u].x, max(r.w, w5[k + 1u].y));
-        }
-        red[rep * P.nred + wid.x] = r;
+    red[rep * P.nred + i] = r;
+}
+
+var<workgroup> w_far: array<vec4<f32>, WG>;
+
+/// Takes over the exact energy and gradient. Only here a descent ends.
+@compute @workgroup_size(WG)
+fn refit(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+    rep = wid.z;
+    let s = sums(lid, P.n);
+    if (lid != 0u || !unfinished()) {
+        return;
     }
+    ctl[rep].status = RUNNING;
+    ctl[rep].tries = 0u;
+    // a new direction, also after a rejected step
+    ctl[rep].accepted = 1u;
+    // Far forces that change too much show in a rising energy.
+    let de = f32(s.hi - ctl[rep].ref_hi) * 65536.0 + f32(s.lo - ctl[rep].ref_lo);
+    if (de > 0.01 * ESCALE && ctl[rep].iter > 0u) {
+        ctl[rep].rises += 1u;
+        if (ctl[rep].rises >= 3u) {
+            ctl[rep].rises = 0u;
+            ctl[rep].near *= 1.4;
+        }
+    }
+    ctl[rep].ref_hi = s.hi;
+    ctl[rep].ref_lo = s.lo;
+    ctl[rep].e_hi = s.hi;
+    ctl[rep].e_lo = s.lo;
+    ctl[rep].gmax = s.gmax;
+    if (s.gmax <= P.gtol) {
+        ctl[rep].status = CONVERGED;
+    } else if (!(s.gmax < 1e30)) {
+        // a list is too short
+        ctl[rep].status = STALLED;
+    }
+}
+
+struct Sums {
+    hi: i32,
+    lo: i32,
+    slope: f32,
+    gmax: f32,
 }
 
 var<workgroup> w_hi: array<i32, WG>;
 var<workgroup> w_lo: array<i32, WG>;
 
+/// Sums of `count` entries of `red` (for the first invocation).
+fn sums(lid: u32, count: u32) -> Sums {
+    var hi = 0;
+    var lo = 0;
+    var r = vec2<f32>(0.0);
+    for (var k = lid; k < count; k += WG) {
+        let v = red[rep * P.nred + k];
+        hi += i32(v.x);
+        lo += i32(v.y);
+        r = vec2<f32>(r.x + v.z, max(r.y, v.w));
+    }
+    w_hi[lid] = hi;
+    w_lo[lid] = lo;
+    w5[lid] = r;
+    workgroupBarrier();
+    if (lid == 0u) {
+        for (var k = 1u; k < WG; k++) {
+            hi += w_hi[k];
+            lo += w_lo[k];
+            r = vec2<f32>(r.x + w5[k].x, max(r.y, w5[k].y));
+        }
+    }
+    return Sums(hi, lo, r.x, r.y);
+}
+
 /// Accepts or rejects the trial structure.
 @compute @workgroup_size(WG)
 fn control(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
     rep = wid.z;
-    var hi = 0;
-    var lo = 0;
-    var r = vec4<f32>(0.0);
-    for (var k = lid; k < (P.n + ROWS - 1u) / ROWS; k += WG) {
-        hi += i32(red[rep * P.nred + k].x);
-        lo += i32(red[rep * P.nred + k].y);
-        r = vec4<f32>(0.0, 0.0, r.z + red[rep * P.nred + k].z, max(r.w, red[rep * P.nred + k].w));
-    }
-    w_hi[lid] = hi;
-    w_lo[lid] = lo;
-    w4[lid] = r;
-    workgroupBarrier();
+    let sum = sums(lid, (P.n + NEAR_ROWS - 1u) / NEAR_ROWS);
     if (lid != 0u || !running()) {
         return;
     }
-    for (var k = 1u; k < WG; k++) {
-        hi += w_hi[k];
-        lo += w_lo[k];
-        r = vec4<f32>(0.0, 0.0, r.z + w4[k].z, max(r.w, w4[k].w));
-    }
+    let hi = sum.hi;
+    let lo = sum.lo;
+    let r = vec4<f32>(0.0, 0.0, sum.slope, sum.gmax);
     ctl[rep].evals += 1u;
     ctl[rep].fresh = 0u;
     let fresh = ctl[rep].status == NEW;
@@ -264,7 +494,8 @@ fn control(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_inde
         ctl[rep].accepted = 0u;
         ctl[rep].tries += 1u;
         if (ctl[rep].tries > 12u || fresh) {
-            ctl[rep].status = STALLED;
+            ctl[rep].stalls += 1u;
+            ctl[rep].status = select(WAITING, STALLED, fresh || ctl[rep].stalls > 2u);
             return;
         }
         let q = 0.5 * descent / (de + descent);
@@ -284,8 +515,10 @@ fn control(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_inde
     ctl[rep].e_lo = lo;
     ctl[rep].gmax = r.w;
     ctl[rep].cur = other();
+    ctl[rep].stalls = 0u;
     if (r.w <= P.gtol) {
-        ctl[rep].status = CONVERGED;
+        // with these far forces: waits for the exact ones
+        ctl[rep].status = WAITING;
     } else if (ctl[rep].iter >= P.max_iters) {
         ctl[rep].status = MAX_ITERS;
     }

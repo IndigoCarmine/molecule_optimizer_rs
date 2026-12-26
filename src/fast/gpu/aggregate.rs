@@ -1,9 +1,12 @@
 //! Minimization of one large aggregate on the GPU: the algorithm of
 //! [`crate::fast::aggregate`] with all of its parts in compute passes.
 //!
-//! All pairs are evaluated, without a cutoff. The parameters of a pair are
-//! looked up by a 16-bit number in an `n x n` matrix, which is much faster to
-//! read than pair lists. Positions are 32-bit fixed-point numbers, so that
+//! There is no cutoff. All pairs are evaluated whenever the blocks are
+//! renewed; in the steps between, pairs of distant molecules keep the forces
+//! they had then (their energy is linear), and lists hold the other pairs. A
+//! descent only ends at a structure whose gradient over all pairs is small,
+//! so the minima are those of the full energy. The parameters of a pair are
+//! looked up by a 16-bit number in an `n x n` matrix. Positions are 32-bit fixed-point numbers, so that
 //! distances keep their digits far from the origin, and energies are summed
 //! as integers. The CPU finishes the structure in `f64`.
 
@@ -22,7 +25,7 @@ const SHADER: &str = include_str!("shaders/aggregate.wgsl");
 /// L-BFGS memory.
 const M: usize = 7;
 /// Vectors per system.
-const NVEC: usize = 4 + 3 * M;
+const NVEC: usize = 5 + 3 * M;
 /// Bytes of the shader's `Ctl`.
 const CTL: usize = size_of::<Head>() + 4 * (2 * M + 2 * M * M);
 /// Dot products per step without new blocks, and atoms per partial sum.
@@ -35,6 +38,7 @@ const EVALS: usize = 40;
 const RUNNING: u32 = 1;
 const CONVERGED: u32 = 2;
 const STALLED: u32 = 4;
+const WAITING: u32 = 5;
 /// Most descents side by side for one call of `minimize_aggregate`.
 const MAX_LANES: usize = 4;
 /// Atoms up to which energies and coordinates fit their integers.
@@ -62,7 +66,12 @@ struct ParamsGpu {
     cutoff2: f32,
     nblk: u32,
     nred: u32,
-    pad: [u32; 3],
+    lists: u32,
+    lanes: u32,
+    near: f32,
+    nkinds: u32,
+    list: u32,
+    pad: [u32; 2],
 }
 
 /// Start of the shader's `Ctl`.
@@ -85,12 +94,30 @@ struct Head {
     unit: f32,
     fresh: u32,
     max_step: f32,
+    stalls: u32,
+    near: f32,
+    ref_hi: i32,
+    ref_lo: i32,
+    rises: u32,
+    pad: [u32; 3],
 }
 
-const NAMES: [&str; 12] = [
+/// Molecules with a smaller gap (Å) between their boxes are near: their pairs
+/// are evaluated in every step, all others when the blocks are renewed.
+const NEAR: f32 = 6.0;
+/// Invocations per atom in the loop over near pairs.
+const NEAR_SPLIT: usize = 16;
+/// Most near pairs of an atom.
+const LIST: usize = 2047;
+
+const NAMES: [&str; 16] = [
     "bonded",
     "atoms",
     "control",
+    "bonded_cur",
+    "boxes",
+    "exact",
+    "refit",
     "internals",
     "assemble",
     "diagonal",
@@ -102,7 +129,7 @@ const NAMES: [&str; 12] = [
     "trial",
 ];
 /// Passes that only a step with new blocks has.
-const RENEW: std::ops::Range<usize> = 3..7;
+const RENEW: std::ops::Range<usize> = 3..11;
 
 /// Pipelines of every pass for a common step and one that renews the blocks.
 #[derive(Clone)]
@@ -123,6 +150,7 @@ fn stages(ctx: &GpuContext, form: Form) -> Stages {
             ("MM", Const::U((M * M) as u32)),
             ("SLICE", Const::U(SLICE as u32)),
             ("SPLIT", Const::U(SPLIT as u32)),
+            ("NEAR_SPLIT", Const::U(NEAR_SPLIT as u32)),
             ("NKIND", Const::U(NKIND as u32)),
             ("ALL", Const::B(all)),
             ("MMFF", Const::B(form == Form::Mmff)),
@@ -131,6 +159,7 @@ fn stages(ctx: &GpuContext, form: Form) -> Stages {
             ("RUNNING", Const::U(RUNNING)),
             ("CONVERGED", Const::U(CONVERGED)),
             ("MAX_ITERS", Const::U(3)),
+            ("WAITING", Const::U(WAITING)),
             ("STALLED", Const::U(STALLED)),
         ]);
         let m = util::module(ctx, "aggregate", &[&h, SHADER, TERMS]);
@@ -342,7 +371,12 @@ fn system(blocks: &Blocks) -> Option<System> {
         cutoff2: (BLOCK_CUTOFF * BLOCK_CUTOFF) as f32,
         nblk: u(blk),
         nred: 0,
-        pad: [0; 3],
+        lists: 0,
+        lanes: 0,
+        near: NEAR,
+        nkinds: u(kinds.len()),
+        list: u(n.min(LIST)),
+        pad: [0; 2],
     };
     Some(System {
         tables: t,
@@ -528,13 +562,16 @@ impl Device {
         }
         // as many lanes as fit
         let fits = |lanes: usize| {
-            let vecs = 16 * (lanes * n * NVEC + sys.kinds.len());
-            (4 * lanes * sys.blk).max(vecs) as u64 <= limit
+            let vecs =
+                16 * (lanes * (n * NVEC + 2 * sys.params.nblocks as usize) + sys.kinds.len());
+            (4 * lanes * (sys.blk + n * (sys.params.list as usize + 1))).max(vecs) as u64 <= limit
         };
         let lanes = (1..=lanes).rev().find(|&l| fits(l))?;
         // partial sums of `dots`, or one per atom
         let nred = (n.div_ceil(SLICE) * (NDOT + M * M)).max(n);
         sys.params.nred = u(nred);
+        sys.params.lists = u(lanes * sys.blk);
+        sys.params.lanes = u(lanes);
         sys.params.kinds = u(lanes * n * NVEC);
         let stages = {
             let mut p = gpu.agg_pipes.lock().unwrap_or_else(|e| e.into_inner());
@@ -545,11 +582,11 @@ impl Device {
         let uniform = util::uniform(ctx, "aggregate params", size_of::<ParamsGpu>());
         let idx = upload(ctx, "aggregate idx", &sys.tables.idx);
         let par = upload(ctx, "aggregate par", &sys.tables.par);
-        let pos = util::storage(ctx, "aggregate pos", 32 * n * lanes);
+        let pos = util::storage(ctx, "aggregate pos", 48 * n * lanes);
         let vecs = util::storage(
             ctx,
             "aggregate vecs",
-            16 * (lanes * n * NVEC + sys.kinds.len()),
+            16 * (lanes * (n * NVEC + 2 * sys.params.nblocks as usize) + sys.kinds.len()),
         );
         let kinds = bytemuck::cast_slice(&sys.kinds);
         ctx.queue()
@@ -559,7 +596,11 @@ impl Device {
             "aggregate slots",
             32 * lanes * sys.params.nslots as usize,
         );
-        let blk = util::storage(ctx, "aggregate blocks", 4 * lanes * sys.blk);
+        let blk = util::storage(
+            ctx,
+            "aggregate blocks",
+            4 * lanes * (sys.blk + n * (sys.params.list as usize + 1)),
+        );
         let red = util::storage(ctx, "aggregate sums", 16 * lanes * nred);
         let ctl = util::storage(ctx, "aggregate ctl", lanes * CTL);
         let group = util::seq_bind_group(
@@ -590,13 +631,16 @@ impl Device {
         let n = self.params.n as usize;
         let ndots = NDOT + if all { M * M } else { 0 };
         match NAMES[k] {
-            "bonded" | "internals" => grid(self.nterms.div_ceil(64)),
+            "bonded" | "bonded_cur" | "internals" => grid(self.nterms.div_ceil(64)),
             "assemble" => grid(self.nentries.div_ceil(64)),
-            "atoms" | "diagonal" => [u(n.div_ceil(64 / SPLIT)), 1],
+            "atoms" => [u(n.div_ceil(64 / NEAR_SPLIT)), 1],
+            "diagonal" => [u(n.div_ceil(64 / SPLIT)), 1],
+            "boxes" => [self.params.nblocks.div_ceil(64), 1],
+            "exact" => [u(n), 1],
             "apply" => [u(n.div_ceil(8)), 1],
             "invert" => [self.params.nblocks, 1],
             "dots" => [u(ndots.div_ceil(64)), u(n.div_ceil(SLICE))],
-            "control" | "solve" => [1, 1],
+            "control" | "refit" | "solve" => [1, 1],
             _ => [u(n.div_ceil(64)), 1],
         }
     }
@@ -674,6 +718,7 @@ impl Device {
                 unit: unit as f32,
                 max_step: *max_step as f32,
                 iter: u(*iter),
+                near: self.params.near,
                 ..bytemuck::Zeroable::zeroed()
             },
         );
@@ -739,7 +784,7 @@ impl Device {
                 let mut h = [<Head as bytemuck::Zeroable>::zeroed()];
                 util::read_mapped(back, lane * CTL, &mut h);
                 // (submission k may still show the task before)
-                if k < first || h[0].status <= RUNNING {
+                if k < first || h[0].status <= RUNNING || h[0].status == WAITING {
                     continue;
                 }
                 let cur = h[0].cur as usize;

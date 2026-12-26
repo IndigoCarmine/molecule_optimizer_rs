@@ -166,21 +166,21 @@ let mut pos = droplet.flat_coords();
 let r = gpu.minimize_aggregate(&ff, &mut pos, &AggregateOptions::default())?;
 ```
 
-The energy is the exact one (all pairs), and convergence (no gradient component above 0.01 kcal/mol/Å) and the final energy are checked on the CPU in `f64`. Mean times for one minimization of a random droplet with MMFF (RTX 5070 Ti, 24 CPU threads):
+The energy is the exact one (all pairs). Between the exact evaluations, one in 20 steps, the GPU keeps the forces between distant molecules fixed; a descent ends only where the gradient over all pairs is small. Convergence (no gradient component above 0.01 kcal/mol/Å) and the final energy are checked on the CPU in `f64`. Mean times for one minimization of a random droplet with MMFF (RTX 5070 Ti, 24 CPU threads):
 
 | System | Atoms | `minimize_with` (L-BFGS, CPU) | Aggregate, CPU | Aggregate, GPU |
 |---|---|---|---|---|
-| 667 water | 2001 | 2.6 s | 2.4 s | 0.15 s |
-| 167 benzene | 2004 | 10.5 s | 2.2 s | 0.14 s |
-| 61 ibuprofen | 2013 | 24 s | 2.7 s | 0.19 s |
+| 667 water | 2001 | 2.6 s | 2.4 s | 0.11 s |
+| 167 benzene | 2004 | 10.5 s | 2.2 s | 0.10 s |
+| 61 ibuprofen | 2013 | 24 s | 2.7 s | 0.16 s |
 
 A droplet has very many minima, and each method ends in another one. A single fast descent ended slightly higher than plain L-BFGS for ibuprofen, so by default two descents are made and the lower minimum is kept (on the GPU side by side; `attempts: 1` takes about 0.7 of the time there and half on the CPU). Mean energies (kcal/mol, with standard errors) over many random starts:
 
 | System | `minimize_with` | GPU, one descent | GPU, best of two (default) |
 |---|---|---|---|
-| 667 water | -7813.3 ± 3.3 | -7813.4 ± 2.1 | -7822.8 ± 1.8 |
-| 167 benzene | 1628.7 ± 1.2 | 1624.5 ± 0.7 | 1621.5 ± 0.6 |
-| 61 ibuprofen | 638.8 ± 2.6 | 646.3 ± 2.8 | 636.0 ± 2.4 |
+| 667 water | -7813.3 ± 3.3 | -7813.4 ± 2.1 | -7821.5 ± 2.1 |
+| 167 benzene | 1628.7 ± 1.2 | 1624.5 ± 0.7 | 1622.7 ± 0.6 |
+| 61 ibuprofen | 638.8 ± 2.6 | 646.3 ± 2.8 | 637.3 ± 2.3 |
 
 UFF, MMFF and GAFF without constraints or custom terms are supported. The CPU takes over above 30,000 atoms and for systems with more than 65,000 different kinds of atom pairs, such as a large molecule in which every atom has its own charge.
 

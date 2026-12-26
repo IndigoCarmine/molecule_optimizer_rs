@@ -208,15 +208,21 @@ impl Memo {
 /// Numbers of the distinct parameter sets (from 1) in an `n x n` matrix, two
 /// per word (appended to `idx`), and the sets. `None` if there are too many.
 fn pair_numbers(blocks: &Blocks, n: usize, stride: usize, idx: &mut Vec<u32>) -> Option<Vec<Key>> {
-    let key = |p: &crate::fast::source::Pair| (p.3.map(|x| (x as f32).to_bits()), p.2);
-    let size = blocks.pairs.len().div_ceil(rayon::current_num_threads());
-    let parts: Vec<_> = blocks.pairs.par_chunks(size.max(1)).collect();
+    let pair = |t: usize| {
+        let (i, j, flag, p) = blocks.pairs.get(t);
+        (
+            i as usize,
+            j as usize,
+            (p.map(|x| (x as f32).to_bits()), flag),
+        )
+    };
+    let parts = blocks.pairs.parts();
     let sets: Vec<HashSet<Key>> = parts
         .par_iter()
         .map(|c| {
             let mut m = HashSet::new();
             let mut memo = Memo::new();
-            for k in c.iter().map(key) {
+            for k in c.clone().map(|t| pair(t).2) {
                 memo.get(k, || {
                     m.insert(k);
                     0
@@ -241,10 +247,8 @@ fn pair_numbers(blocks: &Blocks, n: usize, stride: usize, idx: &mut Vec<u32>) ->
     let words = as_atomic(&mut idx[start..]);
     parts.par_iter().for_each(|c| {
         let mut memo = Memo::new();
-        for p in *c {
-            let k = key(p);
+        for (i, j, k) in c.clone().map(pair) {
             let v = u32::from(memo.get(k, || numbers[&k]));
-            let (i, j) = (p.0 as usize, p.1 as usize);
             for at in [i * stride + j, j * stride + i] {
                 words[at / 2].fetch_or(v << (16 * (at % 2)), Ordering::Relaxed);
             }

@@ -15,7 +15,7 @@
 //! in another local minimum.
 
 use super::FastForceField;
-use super::source::{Form, Pair, Source};
+use super::source::{Form, Pairs, Source};
 use crate::error::{Error, Result};
 use crate::ff::ForceField;
 use nalgebra::{DMatrix, Matrix3, Vector3};
@@ -85,7 +85,7 @@ pub(crate) struct Blocks<'a> {
     pub atoms: Vec<Vec<usize>>,
     /// Block of every atom and position in it.
     pub place: Vec<(usize, usize)>,
-    pub pairs: Vec<Pair>,
+    pub pairs: Pairs<'a>,
 }
 
 /// dE/dr and d2E/dr2 of a pair.
@@ -215,7 +215,7 @@ impl<'a> Blocks<'a> {
                 atoms.push(part.to_vec());
             }
         }
-        let pairs = src.pairs(form);
+        let pairs = Pairs::new(&src, form);
         Ok(Blocks {
             src,
             form,
@@ -276,14 +276,15 @@ impl<'a> Blocks<'a> {
         }
         // pairs: always on the diagonal, off it within a block
         type Part = (Vec<Matrix3<f64>>, Vec<(usize, usize, usize, Matrix3<f64>)>);
-        let size = self.pairs.len().div_ceil(rayon::current_num_threads());
         let parts: Vec<Part> = self
             .pairs
-            .par_chunks(size.max(1))
+            .parts()
+            .into_par_iter()
             .map(|list| {
                 let mut diag = vec![Matrix3::zeros(); self.place.len()];
                 let mut off = Vec::new();
-                for &(i, j, flag, ref p) in list {
+                for t in list {
+                    let (i, j, flag, p) = self.pairs.get(t);
                     let (i, j) = (i as usize, j as usize);
                     let d = Vector3::from_fn(|k, _| x[3 * i + k] - x[3 * j + k]);
                     let r2 = d.norm_squared();
@@ -291,7 +292,7 @@ impl<'a> Blocks<'a> {
                         continue;
                     }
                     let r = r2.sqrt().max(0.1);
-                    let (f1, f2) = pair_derivatives(self.form, r, flag, p);
+                    let (f1, f2) = pair_derivatives(self.form, r, flag, &p);
                     // only what keeps the block positive definite
                     let (f1, f2) = (f1.max(0.0) / r, f2.max(0.0));
                     let m = d * d.transpose() * ((f2 - f1) / (r * r)) + Matrix3::identity() * f1;

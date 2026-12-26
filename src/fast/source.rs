@@ -168,6 +168,43 @@ impl<'a> Source<'a> {
     }
 }
 
+/// The pairs of [`Source::pairs`] one by one, without a list of all (80 MB for
+/// 2000 atoms) where possible.
+pub(crate) enum Pairs<'a> {
+    Direct(&'a crate::fast::ExactNonbonded),
+    List(Vec<Pair>),
+}
+
+impl<'a> Pairs<'a> {
+    pub(crate) fn new(src: &Source<'a>, form: Form) -> Pairs<'a> {
+        match src.ff.exact_nonbonded() {
+            Some(nb) if form != Form::Gaff => Pairs::Direct(nb),
+            _ => Pairs::List(src.pairs(form)),
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Pairs::Direct(nb) => nb.pair_count(),
+            Pairs::List(v) => v.len(),
+        }
+    }
+
+    pub(crate) fn get(&self, t: usize) -> Pair {
+        match self {
+            Pairs::Direct(nb) => nb.pair_at(t),
+            Pairs::List(v) => v[t],
+        }
+    }
+
+    /// Ranges of about equal size, one per thread.
+    pub(crate) fn parts(&self) -> Vec<std::ops::Range<usize>> {
+        let n = self.len();
+        let size = n.div_ceil(rayon::current_num_threads()).max(1);
+        (0..n).step_by(size).map(|s| s..n.min(s + size)).collect()
+    }
+}
+
 /// Atoms, flag and parameters of a nonbonded pair.
 pub(crate) type Pair = (u32, u32, bool, [f64; 3]);
 

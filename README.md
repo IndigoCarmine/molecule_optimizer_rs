@@ -170,9 +170,9 @@ The energy is the exact one (all pairs). Between the exact evaluations, one in 2
 
 | System | Atoms | `minimize_with` (L-BFGS, CPU) | Aggregate, CPU | Aggregate, GPU |
 |---|---|---|---|---|
-| 667 water | 2001 | 2.6 s | 2.4 s | 0.11 s |
-| 167 benzene | 2004 | 10.5 s | 2.2 s | 0.10 s |
-| 61 ibuprofen | 2013 | 24 s | 2.7 s | 0.16 s |
+| 667 water | 2001 | 2.6 s | 2.2 s | 0.10 s |
+| 167 benzene | 2004 | 10.5 s | 2.2 s | 0.09 s |
+| 61 ibuprofen | 2013 | 24 s | 2.6 s | 0.15 s |
 
 A droplet has very many minima, and each method ends in another one. A single fast descent ended slightly higher than plain L-BFGS for ibuprofen, so by default two descents are made and the lower minimum is kept (on the GPU side by side; `attempts: 1` takes about 0.7 of the time there and half on the CPU). Mean energies (kcal/mol, with standard errors) over many random starts:
 

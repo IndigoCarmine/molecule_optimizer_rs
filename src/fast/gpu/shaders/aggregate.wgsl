@@ -919,6 +919,8 @@ fn dots(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 
 var<workgroup> w_dot: array<f32, NALL>;
+var<workgroup> w_sy: array<f32, MM>;
+var<workgroup> w_yy: array<f32, MM>;
 
 /// Two-loop recursion on the dot products.
 @compute @workgroup_size(WG)
@@ -934,65 +936,83 @@ fn solve(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index)
             w_dot[q] = t;
         }
     }
+    let fresh = ctl[rep].fresh == 1u;
+    let slot = ctl[rep].head;
+    let head = select(slot, (slot + 1u) % M, fresh);
+    // the products of the updates, with those of a new one
+    if (live && lid < MM) {
+        w_sy[lid] = ctl[rep].sy[lid];
+        w_yy[lid] = ctl[rep].yy[lid];
+    }
+    workgroupBarrier();
+    if (live && lid < MM) {
+        let i = lid / M;
+        let j = lid % M;
+        if (fresh && i == slot) {
+            w_sy[lid] = w_dot[3u * M + j];
+            w_yy[lid] = w_dot[4u * M + j];
+        } else if (fresh && j == slot) {
+            w_sy[lid] = w_dot[2u * M + i];
+            w_yy[lid] = w_dot[4u * M + i];
+        }
+        if (ALL) {
+            w_yy[lid] = w_dot[NDOT + lid];
+        }
+        if (fresh) {
+            ctl[rep].sy[lid] = w_sy[lid];
+        }
+        if (fresh || ALL) {
+            ctl[rep].yy[lid] = w_yy[lid];
+        }
+    }
     workgroupBarrier();
     if (lid != 0u || !live) {
         return;
     }
-    if (ctl[rep].fresh == 1u) {
-        let h = ctl[rep].head;
-        ctl[rep].count = min(ctl[rep].count + 1u, M);
-        for (var i = 0u; i < M; i++) {
-            ctl[rep].sy[i * M + h] = w_dot[2u * M + i];
-            ctl[rep].sy[h * M + i] = w_dot[3u * M + i];
-            ctl[rep].yy[i * M + h] = w_dot[4u * M + i];
-            ctl[rep].yy[h * M + i] = w_dot[4u * M + i];
-        }
-        ctl[rep].head = (h + 1u) % M;
+    // (only few accesses to storage from here on: they are slow one by one)
+    var count = ctl[rep].count;
+    if (fresh) {
+        count = min(count + 1u, M);
+        ctl[rep].head = head;
         ctl[rep].fresh = 0u;
     }
-    if (ALL) {
-        for (var i = 0u; i < M * M; i++) {
-            ctl[rep].yy[i] = w_dot[NDOT + i];
-        }
-    }
     if (ctl[rep].accepted == 0u) {
+        ctl[rep].count = count;
         return;
     }
-    let count = ctl[rep].count;
-    for (var i = 0u; i < M; i++) {
-        ctl[rep].a[i] = 0.0;
-        ctl[rep].c[i] = 0.0;
-    }
+    var a: array<f32, M>;
+    var c: array<f32, M>;
     // newest first
     for (var t = 1u; t <= count; t++) {
-        let i = (ctl[rep].head + M - t) % M;
+        let i = (head + M - t) % M;
         var v = w_dot[i];
         for (var j = 0u; j < M; j++) {
-            v -= ctl[rep].a[j] * ctl[rep].sy[i * M + j];
+            v -= a[j] * w_sy[i * M + j];
         }
-        ctl[rep].a[i] = v / ctl[rep].sy[i * M + i];
+        a[i] = v / w_sy[i * M + i];
     }
     for (var t = count; t >= 1u; t--) {
-        let i = (ctl[rep].head + M - t) % M;
+        let i = (head + M - t) % M;
         var v = w_dot[M + i];
         for (var j = 0u; j < M; j++) {
-            v += ctl[rep].c[j] * ctl[rep].sy[j * M + i] - ctl[rep].a[j] * ctl[rep].yy[i * M + j];
+            v += c[j] * w_sy[j * M + i] - a[j] * w_yy[i * M + j];
         }
-        ctl[rep].c[i] = ctl[rep].a[i] - v / ctl[rep].sy[i * M + i];
+        c[i] = a[i] - v / w_sy[i * M + i];
     }
     var slope = w_dot[5u * M];
     for (var j = 0u; j < M; j++) {
-        slope += ctl[rep].c[j] * w_dot[j] - ctl[rep].a[j] * w_dot[M + j];
+        slope += c[j] * w_dot[j] - a[j] * w_dot[M + j];
     }
     if (!(slope > 0.0)) {
         // forget everything
-        ctl[rep].count = 0u;
-        for (var i = 0u; i < M; i++) {
-            ctl[rep].a[i] = 0.0;
-            ctl[rep].c[i] = 0.0;
-        }
+        count = 0u;
+        a = array<f32, M>();
+        c = array<f32, M>();
         slope = w_dot[5u * M];
     }
+    ctl[rep].count = count;
+    ctl[rep].a = a;
+    ctl[rep].c = c;
     ctl[rep].slope = slope;
 }
 

@@ -22,22 +22,24 @@ use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 
-const WGSL: &str = include_str!("shaders/minimize.wgsl");
+/// Force fields and optimizer, without entry point.
+const CORE: &str = include_str!("shaders/minimize.wgsl");
+const MAIN: &str = include_str!("shaders/minimize_main.wgsl");
 /// Invocations per workgroup (structure) for small and large molecules, and
 /// the number of atoms from which a molecule counts as large.
 const WG: [u32; 2] = [64, 128];
-const LARGE: usize = 30;
+pub(super) const LARGE: usize = 30;
 /// Vectors per structure (x, g, trial x, trial g, direction, H g, twice s
 /// and H y).
-const NVEC: usize = 10;
+pub(super) const NVEC: usize = 10;
 /// Most term kinds of a force field (MMFF; the others leave some empty).
 const NKIND: usize = 5;
 /// Evaluations per submission (keeps each one far below driver time limits).
 const EVALS: u32 = 40;
 /// Buffer size at which a batch is split.
-const MAX_BYTES: u64 = 512 << 20;
+pub(super) const MAX_BYTES: u64 = 512 << 20;
 
-const NEW: u32 = 0;
+pub(super) const NEW: u32 = 0;
 const RUNNING: u32 = 1;
 const CONVERGED: u32 = 2;
 const MAX_ITERS: u32 = 3;
@@ -58,13 +60,13 @@ struct ParamsGpu {
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct SysGpu {
-    hdr: u32,
-    v0: u32,
-    f0: u32,
-    h0: u32,
-    x0: u32,
-    id: u32,
+pub(super) struct SysGpu {
+    pub(super) hdr: u32,
+    pub(super) v0: u32,
+    pub(super) f0: u32,
+    pub(super) h0: u32,
+    pub(super) x0: u32,
+    pub(super) id: u32,
 }
 
 #[repr(C)]
@@ -123,24 +125,24 @@ pub struct GpuMinimized {
 
 /// Integer and float tables of all force fields of a batch.
 #[derive(Default)]
-struct Tables {
-    idx: Vec<u32>,
-    par: Vec<f32>,
+pub(super) struct Tables {
+    pub(super) idx: Vec<u32>,
+    pub(super) par: Vec<f32>,
 }
 
 /// A packed force field: header position and force slots per structure.
-struct Packed {
-    hdr: u32,
-    nslots: usize,
+pub(super) struct Packed {
+    pub(super) hdr: u32,
+    pub(super) nslots: usize,
 }
 
-fn u(x: usize) -> u32 {
+pub(super) fn u(x: usize) -> u32 {
     u32::try_from(x).expect("GPU table exceeds u32")
 }
 
 /// Functional forms, one shader variant each.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Form {
+pub(super) enum Form {
     Uff,
     Mmff,
     Gaff,
@@ -160,16 +162,16 @@ struct GaffTerms {
 }
 
 /// Force field of one or more structures, ready to be packed.
-struct Source<'a> {
+pub(super) struct Source<'a> {
     ff: &'a FastForceField,
     gaff: GaffTerms,
     /// `None`: only bonds and Lennard-Jones pairs, which UFF and GAFF share.
-    form: Option<Form>,
+    pub(super) form: Option<Form>,
 }
 
 impl<'a> Source<'a> {
     /// `None` if the force field has terms the shader does not know.
-    fn new(ff: &'a FastForceField) -> Option<Source<'a>> {
+    pub(super) fn new(ff: &'a FastForceField) -> Option<Source<'a>> {
         let opaque = ff.exact_opaque()?;
         let mut g = GaffTerms::default();
         let mut known = true;
@@ -296,7 +298,7 @@ impl<'a> Source<'a> {
 type Kind<'a> = (Vec<&'a [u32]>, Vec<&'a [f64]>);
 
 impl Tables {
-    fn pack(&mut self, src: &Source, form: Form) -> Packed {
+    pub(super) fn pack(&mut self, src: &Source, form: Form) -> Packed {
         let n = src.ff.num_points();
         let hdr = self.idx.len();
         self.idx.resize(hdr + 4 + 6 * NKIND, 0);
@@ -362,6 +364,9 @@ impl Tables {
     }
 }
 
+/// Pipelines for small and large molecules per [`Form`].
+pub(super) type Pipes = [Option<[wgpu::ComputePipeline; 2]>; 3];
+
 /// Minimizes many structures at once on the GPU.
 ///
 /// Made for conformers and libraries of drug-like molecules (hundreds of
@@ -389,11 +394,13 @@ impl Tables {
 /// # Ok(()) }
 /// ```
 pub struct GpuMinimizer {
-    ctx: GpuContext,
-    layout: wgpu::BindGroupLayout,
+    pub(super) ctx: GpuContext,
+    pub(super) layout: wgpu::BindGroupLayout,
     /// Pipelines (small, large molecules) of every [`Form`], compiled on
     /// first use.
-    pipes: Mutex<[Option<[wgpu::ComputePipeline; 2]>; 3]>,
+    pipes: Mutex<Pipes>,
+    /// The same for basin hopping.
+    pub(super) hop_pipes: Mutex<Pipes>,
 }
 
 impl std::fmt::Debug for GpuMinimizer {
@@ -412,31 +419,41 @@ impl GpuMinimizer {
         GpuMinimizer {
             layout: util::seq_layout(ctx, "minimize", &kinds),
             ctx: ctx.clone(),
-            pipes: Mutex::new([None, None, None]),
+            pipes: Mutex::default(),
+            hop_pipes: Mutex::default(),
         }
     }
 
     fn pipelines(&self, form: Form) -> [wgpu::ComputePipeline; 2] {
         let mut p = self.pipes.lock().unwrap_or_else(|e| e.into_inner());
         p[form as usize]
-            .get_or_insert_with(|| {
-                WG.map(|wg| {
-                    let header = util::header(&[
-                        ("WG", Const::U(wg)),
-                        ("NKIND", Const::U(NKIND as u32)),
-                        ("MMFF", Const::B(form == Form::Mmff)),
-                        ("GAFF", Const::B(form == Form::Gaff)),
-                        ("NEW", Const::U(NEW)),
-                        ("RUNNING", Const::U(RUNNING)),
-                        ("CONVERGED", Const::U(CONVERGED)),
-                        ("MAX_ITERS", Const::U(MAX_ITERS)),
-                        ("STALLED", Const::U(STALLED)),
-                    ]);
-                    let m = util::module(&self.ctx, "minimize", &[&header, WGSL]);
-                    util::pipeline(&self.ctx, "minimize", &m, "main", &self.layout)
-                })
-            })
+            .get_or_insert_with(|| self.compile(form, &[], MAIN))
             .clone()
+    }
+
+    /// Pipelines for small and large molecules with the entry point `main`.
+    pub(super) fn compile(
+        &self,
+        form: Form,
+        consts: &[(&str, Const)],
+        main: &str,
+    ) -> [wgpu::ComputePipeline; 2] {
+        WG.map(|wg| {
+            let mut c = vec![
+                ("WG", Const::U(wg)),
+                ("NKIND", Const::U(NKIND as u32)),
+                ("MMFF", Const::B(form == Form::Mmff)),
+                ("GAFF", Const::B(form == Form::Gaff)),
+                ("NEW", Const::U(NEW)),
+                ("RUNNING", Const::U(RUNNING)),
+                ("CONVERGED", Const::U(CONVERGED)),
+                ("MAX_ITERS", Const::U(MAX_ITERS)),
+                ("STALLED", Const::U(STALLED)),
+            ];
+            c.extend(consts);
+            let m = util::module(&self.ctx, "minimize", &[&util::header(&c), CORE, main]);
+            util::pipeline(&self.ctx, "minimize", &m, "main", &self.layout)
+        })
     }
 
     /// `f32` energies and gradients from the shader (tests).
@@ -746,7 +763,7 @@ struct Lengths {
     xyz: usize,
 }
 
-fn upload<T: bytemuck::Pod>(ctx: &GpuContext, label: &str, data: &[T]) -> wgpu::Buffer {
+pub(super) fn upload<T: bytemuck::Pod>(ctx: &GpuContext, label: &str, data: &[T]) -> wgpu::Buffer {
     let b = util::storage(ctx, label, size_of_val(data));
     if !data.is_empty() {
         ctx.queue().write_buffer(&b, 0, bytemuck::cast_slice(data));

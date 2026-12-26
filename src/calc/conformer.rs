@@ -199,7 +199,7 @@ impl ConformerSearchResult {
     }
 }
 
-fn rmsd_atoms(mol: &Molecule, with_h: bool) -> Vec<usize> {
+pub(super) fn rmsd_atoms(mol: &Molecule, with_h: bool) -> Vec<usize> {
     if with_h {
         (0..mol.num_atoms()).collect()
     } else {
@@ -207,7 +207,7 @@ fn rmsd_atoms(mol: &Molecule, with_h: bool) -> Vec<usize> {
     }
 }
 
-fn rmsd(a: &[V3], b: &[V3], atoms: &[usize]) -> f64 {
+pub(super) fn rmsd(a: &[V3], b: &[V3], atoms: &[usize]) -> f64 {
     let pa: Vec<V3> = atoms.iter().map(|&i| a[i]).collect();
     let pb: Vec<V3> = atoms.iter().map(|&i| b[i]).collect();
     kabsch_rmsd(&pa, &pb)

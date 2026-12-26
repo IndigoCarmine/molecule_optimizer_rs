@@ -379,35 +379,49 @@ pub fn minimize_aggregate(
 ) -> Result<AggregateResult> {
     check(ff, pos)?;
     let blocks = Blocks::new(ff)?;
-    Ok(best_of(pos, opts, |x, o| descend(ff, &blocks, x, o)))
+    let all: Vec<_> = attempts(opts)
+        .map(|(_, max_step)| {
+            let mut x = pos.to_vec();
+            let o = AggregateOptions {
+                max_step,
+                ..opts.clone()
+            };
+            let r = descend(ff, &blocks, &mut x, &o);
+            (x, r)
+        })
+        .collect();
+    Ok(lowest(pos, all))
 }
 
-/// Runs the attempts of `opts` with `run` and keeps the lowest result
-/// (a converged one if there is any).
-pub(crate) fn best_of(
+/// Number and longest step of every attempt.
+pub(crate) fn attempts(opts: &AggregateOptions) -> impl Iterator<Item = (usize, f64)> + use<> {
+    let step = opts.max_step;
+    (0..opts.attempts.max(1)).map(move |k| (k, step * 0.7f64.powi(k as i32)))
+}
+
+/// Puts the lowest result into `pos`, a converged one if there is any.
+pub(crate) fn lowest(
     pos: &mut [f64],
-    opts: &AggregateOptions,
-    mut run: impl FnMut(&mut [f64], &AggregateOptions) -> AggregateResult,
+    all: impl IntoIterator<Item = (Vec<f64>, AggregateResult)>,
 ) -> AggregateResult {
-    let start = pos.to_vec();
-    let mut best = run(pos, opts);
-    let mut o = opts.clone();
-    for _ in 1..opts.attempts {
-        o.max_step *= 0.7;
-        let mut x = start.clone();
-        let r = run(&mut x, &o);
-        let (iterations, evaluations) = (
-            best.iterations + r.iterations,
-            best.evaluations + r.evaluations,
-        );
-        let better = (!r.converged, r.energy) < (!best.converged, best.energy);
-        if better || !best.energy.is_finite() {
+    let mut best: Option<AggregateResult> = None;
+    let mut sum = (0, 0);
+    for (x, r) in all {
+        sum = (sum.0 + r.iterations, sum.1 + r.evaluations);
+        let better = best.is_none_or(|b| {
+            !b.energy.is_finite() || (!r.converged, r.energy) < (!b.converged, b.energy)
+        });
+        if better {
             pos.copy_from_slice(&x);
-            best = r;
+            best = Some(r);
         }
-        (best.iterations, best.evaluations) = (iterations, evaluations);
     }
-    best
+    let best = best.expect("at least one attempt");
+    AggregateResult {
+        iterations: sum.0,
+        evaluations: sum.1,
+        ..best
+    }
 }
 
 pub(crate) fn descend(

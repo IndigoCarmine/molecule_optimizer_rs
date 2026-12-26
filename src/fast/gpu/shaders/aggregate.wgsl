@@ -20,12 +20,12 @@ struct Params {
     kinds: u32,
     stride: u32,
     max_iters: u32,
-    // Å per unit of `pos`
-    unit: f32,
     gtol: f32,
-    max_step: f32,
     damping: f32,
     cutoff2: f32,
+    // elements of `blk` and `red` per descent
+    nblk: u32,
+    nred: u32,
     pad0: u32,
     pad1: u32,
     pad2: u32,
@@ -47,10 +47,11 @@ struct Ctl {
     step: f32,
     slope: f32,
     gmax: f32,
-    fails: u32,
+    // Å per unit of `pos`
+    unit: f32,
     // the update of this step is stored
     fresh: u32,
-    pad: u32,
+    max_step: f32,
     a: array<f32, M>,
     c: array<f32, M>,
     // s_i . y_j, y_i . H y_j
@@ -66,7 +67,7 @@ struct Ctl {
 @group(0) @binding(5) var<storage, read_write> slots: array<vec4<f32>>;
 @group(0) @binding(6) var<storage, read_write> blk: array<f32>;
 @group(0) @binding(7) var<storage, read_write> red: array<vec4<f32>>;
-@group(0) @binding(8) var<storage, read_write> ctl: Ctl;
+@group(0) @binding(8) var<storage, read_write> ctl: array<Ctl>;
 
 // vectors: two gradients, direction, H g, then s, y and H y of every update
 const VP: u32 = 2u;
@@ -74,6 +75,7 @@ const VH: u32 = 3u;
 const VS: u32 = 4u;
 const VY: u32 = 4u + M;
 const VZ: u32 = 4u + 2u * M;
+const NVEC: u32 = 4u + 3u * M;
 
 const WG: u32 = 64u;
 // atoms per workgroup in the pair loop, invocations per atom
@@ -84,15 +86,29 @@ const ESCALE: f32 = 1048576.0;
 var<private> origin: vec3<i32>;
 
 fn coord(x: u32, t: u32) -> vec3<f32> {
-    return vec3<f32>(pos[x + idx[t]].xyz - origin) * P.unit;
+    return vec3<f32>(pos[x + idx[t]].xyz - origin) * ctl[rep].unit;
 }
 
+/// Number of the descent. Several descents of one system run side by side,
+/// so that they share the idle time between the passes.
+var<private> rep: u32;
+
 fn other() -> u32 {
-    return 1u - ctl.cur;
+    return 1u - ctl[rep].cur;
+}
+
+/// Start of half `h` of the positions.
+fn half(h: u32) -> u32 {
+    return (2u * rep + h) * P.n;
+}
+
+/// Start of vector `v`.
+fn row(v: u32) -> u32 {
+    return (rep * NVEC + v) * P.n;
 }
 
 fn running() -> bool {
-    return ctl.status <= RUNNING;
+    return ctl[rep].status <= RUNNING;
 }
 
 struct Term {
@@ -110,7 +126,7 @@ fn term_of(t0: u32) -> Term {
         let h = P.hdr + 4u + 6u * k;
         if (t < idx[h]) {
             let na = idx[h + 4u];
-            return Term(k, idx[h + 1u] + na * t, idx[h + 2u] + idx[h + 5u] * t, idx[h + 3u] + na * t, na);
+            return Term(k, idx[h + 1u] + na * t, idx[h + 2u] + idx[h + 5u] * t, rep * 2u * P.nslots + idx[h + 3u] + na * t, na);
         }
         t -= idx[h];
     }
@@ -123,11 +139,12 @@ fn term_of(t0: u32) -> Term {
 
 @compute @workgroup_size(WG)
 fn bonded(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
+    rep = id.z;
     let t = term_of(id.x + id.y * nw.x * WG);
     if (t.na == 0u || !running()) {
         return;
     }
-    let x = other() * P.n;
+    let x = half(other());
     origin = pos[x + idx[t.atoms]].xyz;
     var e: f32;
     if (MMFF) {
@@ -150,10 +167,11 @@ var<workgroup> w5: array<vec2<f32>, WG>;
 
 @compute @workgroup_size(WG)
 fn atoms(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+    rep = wid.z;
     let i = wid.x * ROWS + lid / SPLIT;
     let part = lid % SPLIT;
     let live = i < P.n && running();
-    let x = other() * P.n;
+    let x = half(other());
     var g = vec4<f32>(0.0);
     if (live) {
         let at = pos[x + i].xyz;
@@ -162,7 +180,7 @@ fn atoms(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index)
             if (k == 0u) {
                 continue;
             }
-            let d = vec3<f32>(at - pos[x + j].xyz) * P.unit;
+            let d = vec3<f32>(at - pos[x + j].xyz) * ctl[rep].unit;
             let q = vecs[P.kinds + k];
             let v = pair(dot(d, d), q.xyz, q.w != 0.0);
             g += vec4<f32>(v.y * d, 0.5 * v.x);
@@ -179,14 +197,14 @@ fn atoms(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index)
                 g += w4[lid + k];
             }
             for (var s = idx[P.inc + i]; s < idx[P.inc + i + 1u]; s++) {
-                g += slots[idx[s]];
+                g += slots[rep * 2u * P.nslots + idx[s]];
             }
-            vecs[x + i] = vec4<f32>(g.xyz, 0.0);
+            vecs[row(other()) + i] = vec4<f32>(g.xyz, 0.0);
             // energy as an integer: differences are exact
             let e = i32(round(clamp(g.w, -2000.0, 2000.0) * ESCALE));
             let a = abs(g.xyz);
             w5[lid] = vec2<f32>(f32(e >> 16u), f32(e & 0xffff));
-            w5[lid + 1u] = vec2<f32>(dot(g.xyz, vecs[VP * P.n + i].xyz), max(a.x, max(a.y, a.z)));
+            w5[lid + 1u] = vec2<f32>(dot(g.xyz, vecs[row(VP) + i].xyz), max(a.x, max(a.y, a.z)));
         }
     }
     workgroupBarrier();
@@ -195,7 +213,7 @@ fn atoms(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index)
         for (var k = 0u; k < WG; k += SPLIT) {
             r = vec4<f32>(r.xy + w5[k], r.z + w5[k + 1u].x, max(r.w, w5[k + 1u].y));
         }
-        red[wid.x] = r;
+        red[rep * P.nred + wid.x] = r;
     }
 }
 
@@ -204,14 +222,15 @@ var<workgroup> w_lo: array<i32, WG>;
 
 /// Accepts or rejects the trial structure.
 @compute @workgroup_size(WG)
-fn control(@builtin(local_invocation_index) lid: u32) {
+fn control(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+    rep = wid.z;
     var hi = 0;
     var lo = 0;
     var r = vec4<f32>(0.0);
     for (var k = lid; k < (P.n + ROWS - 1u) / ROWS; k += WG) {
-        hi += i32(red[k].x);
-        lo += i32(red[k].y);
-        r = vec4<f32>(0.0, 0.0, r.z + red[k].z, max(r.w, red[k].w));
+        hi += i32(red[rep * P.nred + k].x);
+        lo += i32(red[rep * P.nred + k].y);
+        r = vec4<f32>(0.0, 0.0, r.z + red[rep * P.nred + k].z, max(r.w, red[rep * P.nred + k].w));
     }
     w_hi[lid] = hi;
     w_lo[lid] = lo;
@@ -225,43 +244,43 @@ fn control(@builtin(local_invocation_index) lid: u32) {
         lo += w_lo[k];
         r = vec4<f32>(0.0, 0.0, r.z + w4[k].z, max(r.w, w4[k].w));
     }
-    ctl.evals += 1u;
-    ctl.fresh = 0u;
-    let fresh = ctl.status == NEW;
-    let de = (f32(hi - ctl.e_hi) * 65536.0 + f32(lo - ctl.e_lo)) / ESCALE;
-    let descent = ctl.step * ctl.slope;
+    ctl[rep].evals += 1u;
+    ctl[rep].fresh = 0u;
+    let fresh = ctl[rep].status == NEW;
+    let de = (f32(hi - ctl[rep].e_hi) * 65536.0 + f32(lo - ctl[rep].e_lo)) / ESCALE;
+    let descent = ctl[rep].step * ctl[rep].slope;
     // Below the noise of the energy its derivative decides (approximate
     // Wolfe condition).
-    let ok = fresh || de <= -1e-4 * descent || (abs(de) < 0.01 && -r.z <= 0.9 * ctl.slope);
+    let ok = fresh || de <= -1e-4 * descent || (abs(de) < 0.01 && -r.z <= 0.9 * ctl[rep].slope);
     // a NaN is never accepted
     if (!(ok && r.w < 1e30)) {
-        ctl.accepted = 0u;
-        ctl.tries += 1u;
-        if (ctl.tries > 12u || fresh) {
-            ctl.status = STALLED;
+        ctl[rep].accepted = 0u;
+        ctl[rep].tries += 1u;
+        if (ctl[rep].tries > 12u || fresh) {
+            ctl[rep].status = STALLED;
             return;
         }
         let q = 0.5 * descent / (de + descent);
-        ctl.step *= select(0.1, clamp(q, 0.1, 0.5), q > 0.0);
+        ctl[rep].step *= select(0.1, clamp(q, 0.1, 0.5), q > 0.0);
         return;
     }
-    ctl.accepted = 1u;
+    ctl[rep].accepted = 1u;
     if (!fresh) {
-        ctl.iter += 1u;
+        ctl[rep].iter += 1u;
         // s . y without the noise of differences
-        let sy = ctl.step * (ctl.slope - r.z);
-        ctl.fresh = u32(sy > 1e-4 * descent);
+        let sy = ctl[rep].step * (ctl[rep].slope - r.z);
+        ctl[rep].fresh = u32(sy > 1e-4 * descent);
     }
-    ctl.status = RUNNING;
-    ctl.tries = 0u;
-    ctl.e_hi = hi;
-    ctl.e_lo = lo;
-    ctl.gmax = r.w;
-    ctl.cur = other();
+    ctl[rep].status = RUNNING;
+    ctl[rep].tries = 0u;
+    ctl[rep].e_hi = hi;
+    ctl[rep].e_lo = lo;
+    ctl[rep].gmax = r.w;
+    ctl[rep].cur = other();
     if (r.w <= P.gtol) {
-        ctl.status = CONVERGED;
-    } else if (ctl.iter >= P.max_iters) {
-        ctl.status = MAX_ITERS;
+        ctl[rep].status = CONVERGED;
+    } else if (ctl[rep].iter >= P.max_iters) {
+        ctl[rep].status = MAX_ITERS;
     }
 }
 
@@ -299,11 +318,12 @@ fn curvature(k: u32, p: u32) -> f32 {
 /// constant, behind the forces in `slots`.
 @compute @workgroup_size(WG)
 fn internals(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
+    rep = id.z;
     let t = term_of(id.x + id.y * nw.x * WG);
     if (t.na == 0u || !running()) {
         return;
     }
-    let x = ctl.cur * P.n;
+    let x = half(ctl[rep].cur);
     origin = pos[x + idx[t.atoms]].xyz;
     let k = sqrt(max(curvature(t.kind, t.par), 0.0));
     let s = P.nslots + t.slot;
@@ -410,23 +430,24 @@ var<workgroup> w_c: array<vec3<f32>, WG>;
 @compute @workgroup_size(WG)
 fn assemble(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>,
             @builtin(local_invocation_index) lid: u32) {
+    rep = wid.z;
     let e = P.entries + 6u * ((wid.x + wid.y * nw.x) * WG + lid);
     if (e >= P.ids || !running()) {
         return;
     }
     let i = idx[e];
     let j = idx[e + 1u];
-    let to = idx[e + 2u];
+    let to = rep * P.nblk + idx[e + 2u];
     let len = idx[e + 3u];
-    let x = ctl.cur * P.n;
+    let x = half(ctl[rep].cur);
     var m = mat3x3<f32>();
     if (i != j) {
-        m = pair_hessian(vec3<f32>(pos[x + i].xyz - pos[x + j].xyz) * P.unit, pair_id(i, j));
+        m = pair_hessian(vec3<f32>(pos[x + i].xyz - pos[x + j].xyz) * ctl[rep].unit, pair_id(i, j));
         m = -1.0 * m;
     }
     for (var s = idx[e + 4u]; s < idx[e + 5u]; s += 2u) {
-        let a = slots[P.nslots + idx[s]].xyz;
-        let b = slots[P.nslots + idx[s + 1u]].xyz;
+        let a = slots[(2u * rep + 1u) * P.nslots + idx[s]].xyz;
+        let b = slots[(2u * rep + 1u) * P.nslots + idx[s + 1u]].xyz;
         m += mat3x3<f32>(b.x * a, b.y * a, b.z * a);
     }
     for (var r = 0u; r < 3u; r++) {
@@ -439,15 +460,16 @@ fn assemble(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nw: 
 /// Pairs of an atom on the diagonal.
 @compute @workgroup_size(WG)
 fn diagonal(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+    rep = wid.z;
     let i = wid.x * ROWS + lid / SPLIT;
     let part = lid % SPLIT;
     let live = i < P.n && running();
-    let x = ctl.cur * P.n;
+    let x = half(ctl[rep].cur);
     var m = mat3x3<f32>();
     if (live) {
         let at = pos[x + i].xyz;
         for (var j = part; j < P.n; j += SPLIT) {
-            let d = vec3<f32>(at - pos[x + j].xyz) * P.unit;
+            let d = vec3<f32>(at - pos[x + j].xyz) * ctl[rep].unit;
             if (dot(d, d) <= P.cutoff2) {
                 m += pair_hessian(d, pair_id(i, j));
             }
@@ -466,7 +488,7 @@ fn diagonal(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_ind
     let b = P.blocks + 3u * idx[P.place + 2u * i];
     let k = 3u * idx[P.place + 2u * i + 1u];
     let len = 3u * idx[b + 1u];
-    let to = idx[b + 2u] + k * len + k;
+    let to = rep * P.nblk + idx[b + 2u] + k * len + k;
     for (var r = 0u; r < 3u; r++) {
         for (var c = 0u; c < 3u; c++) {
             blk[to + r * len + c] += m[c][r] + select(0.0, P.damping, r == c);
@@ -489,12 +511,13 @@ fn inverse3(m: mat3x3<f32>) -> mat3x3<f32> {
 /// Gauss-Jordan inverse of one block in place, three rows at a time.
 @compute @workgroup_size(256)
 fn invert(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+    rep = wid.z;
     let b = P.blocks + 3u * wid.x;
     if (lid == 0u) {
         w_len = select(0u, 3u * idx[b + 1u], wid.x < P.nblocks && running());
     }
     let len = workgroupUniformLoad(&w_len);
-    let at = idx[b + 2u];
+    let at = rep * P.nblk + idx[b + 2u];
     for (var k = 0u; k < len; k += 3u) {
         if (lid < len) {
             let r = at + k * len + lid;
@@ -534,23 +557,23 @@ fn invert(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index
 /// New s, y; products of the blocks with g and the new y (all y with ALL).
 @compute @workgroup_size(WG)
 fn apply(@builtin(global_invocation_id) id: vec3<u32>) {
+    rep = id.z;
     let i = id.x;
-    if (i >= P.n || !running() || (!ALL && ctl.accepted == 0u)) {
+    if (i >= P.n || !running() || (!ALL && ctl[rep].accepted == 0u)) {
         return;
     }
-    let n = P.n;
-    let g = ctl.cur * n;
-    let o = other() * n;
+    let g = row(ctl[rep].cur);
+    let o = row(other());
     let b = P.blocks + 3u * idx[P.place + 2u * i];
     let list = idx[b];
     let na = idx[b + 1u];
-    let row = idx[b + 2u] + 9u * na * idx[P.place + 2u * i + 1u];
-    let fresh = ctl.fresh == 1u;
+    let first = rep * P.nblk + idx[b + 2u] + 9u * na * idx[P.place + 2u * i + 1u];
+    let fresh = ctl[rep].fresh == 1u;
     var hg = vec3<f32>(0.0);
     var hy = array<vec3<f32>, M>();
     for (var k = 0u; k < na; k++) {
         let j = idx[list + k];
-        let a = row + 3u * k;
+        let a = first + 3u * k;
         let w = 3u * na;
         let m = mat3x3<f32>(
             blk[a], blk[a + w], blk[a + 2u * w],
@@ -560,26 +583,26 @@ fn apply(@builtin(global_invocation_id) id: vec3<u32>) {
         let v = vecs[g + j].xyz;
         hg += m * v;
         if (fresh) {
-            hy[ctl.head] += m * (v - vecs[o + j].xyz);
+            hy[ctl[rep].head] += m * (v - vecs[o + j].xyz);
         }
         if (ALL) {
-            for (var q = 0u; q < ctl.count; q++) {
-                if (!fresh || q != ctl.head) {
-                    hy[q] += m * vecs[(VY + q) * n + j].xyz;
+            for (var q = 0u; q < ctl[rep].count; q++) {
+                if (!fresh || q != ctl[rep].head) {
+                    hy[q] += m * vecs[row(VY + q) + j].xyz;
                 }
             }
         }
     }
-    vecs[VH * n + i] = vec4<f32>(hg, 0.0);
+    vecs[row(VH) + i] = vec4<f32>(hg, 0.0);
     if (fresh) {
-        let h = ctl.head;
-        vecs[(VS + h) * n + i] = vec4<f32>(vec3<f32>(pos[g + i].xyz - pos[o + i].xyz) * P.unit, 0.0);
-        vecs[(VY + h) * n + i] = vec4<f32>(vecs[g + i].xyz - vecs[o + i].xyz, 0.0);
-        vecs[(VZ + h) * n + i] = vec4<f32>(hy[h], 0.0);
+        let h = ctl[rep].head;
+        vecs[row(VS + h) + i] = vec4<f32>(vec3<f32>(pos[half(ctl[rep].cur) + i].xyz - pos[half(other()) + i].xyz) * ctl[rep].unit, 0.0);
+        vecs[row(VY + h) + i] = vec4<f32>(vecs[g + i].xyz - vecs[o + i].xyz, 0.0);
+        vecs[row(VZ + h) + i] = vec4<f32>(hy[h], 0.0);
     }
     if (ALL) {
-        for (var q = 0u; q < ctl.count; q++) {
-            vecs[(VZ + q) * n + i] = vec4<f32>(hy[q], 0.0);
+        for (var q = 0u; q < ctl[rep].count; q++) {
+            vecs[row(VZ + q) + i] = vec4<f32>(hy[q], 0.0);
         }
     }
 }
@@ -591,13 +614,14 @@ const NALL: u32 = NDOT + select(0u, M * M, ALL);
 
 @compute @workgroup_size(WG)
 fn dots(@builtin(global_invocation_id) id: vec3<u32>) {
+    rep = id.z;
     let q = id.x;
     let s = id.y;
-    if (q >= NALL || !running() || (!ALL && ctl.accepted == 0u)) {
+    if (q >= NALL || !running() || (!ALL && ctl[rep].accepted == 0u)) {
         return;
     }
-    let g = ctl.cur;
-    let h = ctl.head;
+    let g = ctl[rep].cur;
+    let h = ctl[rep].head;
     var u: u32;
     var v: u32;
     if (q < 5u * M) {
@@ -616,25 +640,28 @@ fn dots(@builtin(global_invocation_id) id: vec3<u32>) {
         u = VY + (q - NDOT) / M;
         v = VZ + (q - NDOT) % M;
     }
+    u = row(u);
+    v = row(v);
     var t = 0.0;
     let end = min(P.n, (s + 1u) * SLICE);
     for (var a = s * SLICE; a < end; a++) {
-        t += dot(vecs[u * P.n + a].xyz, vecs[v * P.n + a].xyz);
+        t += dot(vecs[u + a].xyz, vecs[v + a].xyz);
     }
-    red[s * NALL + q].x = t;
+    red[rep * P.nred + s * NALL + q].x = t;
 }
 
 var<workgroup> w_dot: array<f32, NALL>;
 
 /// Two-loop recursion on the dot products.
 @compute @workgroup_size(WG)
-fn solve(@builtin(local_invocation_index) lid: u32) {
-    let live = running() && (ALL || ctl.accepted == 1u);
+fn solve(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+    rep = wid.z;
+    let live = running() && (ALL || ctl[rep].accepted == 1u);
     if (live) {
         for (var q = lid; q < NALL; q += WG) {
             var t = 0.0;
             for (var s = 0u; s < (P.n + SLICE - 1u) / SLICE; s++) {
-                t += red[s * NALL + q].x;
+                t += red[rep * P.nred + s * NALL + q].x;
             }
             w_dot[q] = t;
         }
@@ -643,62 +670,62 @@ fn solve(@builtin(local_invocation_index) lid: u32) {
     if (lid != 0u || !live) {
         return;
     }
-    if (ctl.fresh == 1u) {
-        let h = ctl.head;
-        ctl.count = min(ctl.count + 1u, M);
+    if (ctl[rep].fresh == 1u) {
+        let h = ctl[rep].head;
+        ctl[rep].count = min(ctl[rep].count + 1u, M);
         for (var i = 0u; i < M; i++) {
-            ctl.sy[i * M + h] = w_dot[2u * M + i];
-            ctl.sy[h * M + i] = w_dot[3u * M + i];
-            ctl.yy[i * M + h] = w_dot[4u * M + i];
-            ctl.yy[h * M + i] = w_dot[4u * M + i];
+            ctl[rep].sy[i * M + h] = w_dot[2u * M + i];
+            ctl[rep].sy[h * M + i] = w_dot[3u * M + i];
+            ctl[rep].yy[i * M + h] = w_dot[4u * M + i];
+            ctl[rep].yy[h * M + i] = w_dot[4u * M + i];
         }
-        ctl.head = (h + 1u) % M;
-        ctl.fresh = 0u;
+        ctl[rep].head = (h + 1u) % M;
+        ctl[rep].fresh = 0u;
     }
     if (ALL) {
         for (var i = 0u; i < M * M; i++) {
-            ctl.yy[i] = w_dot[NDOT + i];
+            ctl[rep].yy[i] = w_dot[NDOT + i];
         }
     }
-    if (ctl.accepted == 0u) {
+    if (ctl[rep].accepted == 0u) {
         return;
     }
-    let count = ctl.count;
+    let count = ctl[rep].count;
     for (var i = 0u; i < M; i++) {
-        ctl.a[i] = 0.0;
-        ctl.c[i] = 0.0;
+        ctl[rep].a[i] = 0.0;
+        ctl[rep].c[i] = 0.0;
     }
     // newest first
     for (var t = 1u; t <= count; t++) {
-        let i = (ctl.head + M - t) % M;
+        let i = (ctl[rep].head + M - t) % M;
         var v = w_dot[i];
         for (var j = 0u; j < M; j++) {
-            v -= ctl.a[j] * ctl.sy[i * M + j];
+            v -= ctl[rep].a[j] * ctl[rep].sy[i * M + j];
         }
-        ctl.a[i] = v / ctl.sy[i * M + i];
+        ctl[rep].a[i] = v / ctl[rep].sy[i * M + i];
     }
     for (var t = count; t >= 1u; t--) {
-        let i = (ctl.head + M - t) % M;
+        let i = (ctl[rep].head + M - t) % M;
         var v = w_dot[M + i];
         for (var j = 0u; j < M; j++) {
-            v += ctl.c[j] * ctl.sy[j * M + i] - ctl.a[j] * ctl.yy[i * M + j];
+            v += ctl[rep].c[j] * ctl[rep].sy[j * M + i] - ctl[rep].a[j] * ctl[rep].yy[i * M + j];
         }
-        ctl.c[i] = ctl.a[i] - v / ctl.sy[i * M + i];
+        ctl[rep].c[i] = ctl[rep].a[i] - v / ctl[rep].sy[i * M + i];
     }
     var slope = w_dot[5u * M];
     for (var j = 0u; j < M; j++) {
-        slope += ctl.c[j] * w_dot[j] - ctl.a[j] * w_dot[M + j];
+        slope += ctl[rep].c[j] * w_dot[j] - ctl[rep].a[j] * w_dot[M + j];
     }
     if (!(slope > 0.0)) {
         // forget everything
-        ctl.count = 0u;
+        ctl[rep].count = 0u;
         for (var i = 0u; i < M; i++) {
-            ctl.a[i] = 0.0;
-            ctl.c[i] = 0.0;
+            ctl[rep].a[i] = 0.0;
+            ctl[rep].c[i] = 0.0;
         }
         slope = w_dot[5u * M];
     }
-    ctl.slope = slope;
+    ctl[rep].slope = slope;
 }
 
 var<workgroup> w_max: array<f32, WG>;
@@ -706,15 +733,16 @@ var<workgroup> w_max: array<f32, WG>;
 @compute @workgroup_size(WG)
 fn direction(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>,
              @builtin(local_invocation_index) lid: u32) {
+    rep = wid.z;
     let i = id.x;
-    let live = running() && ctl.accepted == 1u;
+    let live = running() && ctl[rep].accepted == 1u;
     var top = 0.0;
     if (i < P.n && live) {
-        var p = vecs[VH * P.n + i].xyz;
-        for (var k = 0u; k < ctl.count; k++) {
-            p += ctl.c[k] * vecs[(VS + k) * P.n + i].xyz - ctl.a[k] * vecs[(VZ + k) * P.n + i].xyz;
+        var p = vecs[row(VH) + i].xyz;
+        for (var k = 0u; k < ctl[rep].count; k++) {
+            p += ctl[rep].c[k] * vecs[row(VS + k) + i].xyz - ctl[rep].a[k] * vecs[row(VZ + k) + i].xyz;
         }
-        vecs[VP * P.n + i] = vec4<f32>(p, 0.0);
+        vecs[row(VP) + i] = vec4<f32>(p, 0.0);
         top = dot(p, p);
     }
     w_max[lid] = top;
@@ -723,7 +751,7 @@ fn direction(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id
         for (var k = 1u; k < WG; k++) {
             top = max(top, w_max[k]);
         }
-        red[wid.x].x = top;
+        red[rep * P.nred + wid.x].x = top;
     }
 }
 
@@ -731,23 +759,24 @@ fn direction(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id
 /// every invocation computes.
 @compute @workgroup_size(WG)
 fn trial(@builtin(global_invocation_id) id: vec3<u32>) {
+    rep = id.z;
     let i = id.x;
     if (i >= P.n || !running()) {
         return;
     }
     var step: f32;
-    if (ctl.accepted == 1u) {
+    if (ctl[rep].accepted == 1u) {
         var top = 0.0;
         for (var k = 0u; k < (P.n + WG - 1u) / WG; k++) {
-            top = max(top, red[k].x);
+            top = max(top, red[rep * P.nred + k].x);
         }
-        step = min(1.0, P.max_step / sqrt(max(top, 1e-30)));
+        step = min(1.0, ctl[rep].max_step / sqrt(max(top, 1e-30)));
         if (i == 0u) {
-            ctl.step = step;
+            ctl[rep].step = step;
         }
     } else {
-        step = ctl.step;
+        step = ctl[rep].step;
     }
-    let d = step * vecs[VP * P.n + i].xyz / P.unit;
-    pos[other() * P.n + i] = vec4<i32>(pos[ctl.cur * P.n + i].xyz - vec3<i32>(round(d)), 0);
+    let d = step * vecs[row(VP) + i].xyz / ctl[rep].unit;
+    pos[half(other()) + i] = vec4<i32>(pos[half(ctl[rep].cur) + i].xyz - vec3<i32>(round(d)), 0);
 }

@@ -41,7 +41,7 @@ use crate::error::{Error, Result};
 #[cfg(feature = "gpu")]
 use crate::fast::{
     FastBuilder, FastForceField,
-    aggregate::AggregateOptions,
+    aggregate::{AggregateOptions, AggregateResult},
     gpu::{Aggregate, GpuMinimizer, run_chains},
 };
 use crate::ff::{ForceField, ForceFieldBuilder};
@@ -692,21 +692,29 @@ pub(crate) fn finish(
     chains: Vec<Chain>,
     cancelled: bool,
 ) -> BasinHoppingResult {
-    let polish = |pos: &mut [f64]| {
-        let r = optim::minimize_with(ff, pos, &opts.minimize, false, &mut optim::NoObserver);
-        (r.energy, r.status)
+    let polish = |v: Vec<Vec<f64>>| {
+        v.into_par_iter()
+            .map(|mut x| {
+                let o = &opts.minimize;
+                let r = optim::minimize_with(ff, &mut x, o, false, &mut optim::NoObserver);
+                (x, r.energy, r.status)
+            })
+            .collect()
     };
     finish_with(mol, moves, opts, chains, cancelled, &polish)
 }
 
-/// [`finish`] with the final minimization `polish` (energy, status).
+/// Minimizes structures to the end: coordinates, energies, status.
+type Polish<'a> = dyn Fn(Vec<Vec<f64>>) -> Vec<(Vec<f64>, f64, MinimizeStatus)> + 'a;
+
+/// [`finish`] with another final minimization.
 fn finish_with(
     mol: &Molecule,
     moves: &Moves,
     opts: &BasinHoppingOptions,
     chains: Vec<Chain>,
     cancelled: bool,
-    polish: &(dyn Fn(&mut [f64]) -> (f64, MinimizeStatus) + Sync),
+    polish: &Polish<'_>,
 ) -> BasinHoppingResult {
     let mut out = BasinHoppingResult {
         cancelled,
@@ -741,10 +749,20 @@ fn finish_with(
         v.sort_by(|a, b| a.energy.total_cmp(&b.energy).then(a.chain.cmp(&b.chain)));
         let low = v.first().map_or(0.0, |m| m.energy);
         v.retain(|m| m.energy - low <= window);
+        // chains often hand over the very same structure
+        v.dedup_by(|b, a| a.energy == b.energy && a.coords == b.coords);
+        // only neighbors in energy are compared
+        let near: Vec<bool> = (0..v.len())
+            .map(|i| {
+                let close = |j: usize| v[j].energy - v[j - 1].energy < tol;
+                (i > 0 && close(i)) || (i + 1 < v.len() && close(i + 1))
+            })
+            .collect();
         let v: Vec<Shape> = v
             .into_par_iter()
-            .map(|m| {
-                let d = if complex {
+            .zip(near)
+            .map(|(m, near)| {
+                let d = if complex && near {
                     sorted_distances(mol, &m.coords)
                 } else {
                     Vec::new()
@@ -775,13 +793,15 @@ fn finish_with(
         opts.energy_window + 0.5,
         opts.max_minima.saturating_mul(2),
     );
+    let fine = polish(rough.iter().map(|m| to_flat(&m.coords)).collect());
     let fine = rough
-        .into_par_iter()
-        .map(|mut m| {
-            let mut pos = to_flat(&m.coords);
-            (m.energy, m.status) = polish(&mut pos);
-            m.coords = to_points(&pos);
-            m
+        .into_iter()
+        .zip(fine)
+        .map(|(m, (x, energy, status))| BasinMinimum {
+            coords: to_points(&x),
+            energy,
+            status,
+            ..m
         })
         .collect();
     out.minima = unique(
@@ -836,62 +856,124 @@ fn quench(ff: &dyn ForceField, x: &mut [V3], opts: &BasinHoppingOptions) -> Opti
     ok.then_some(r.energy)
 }
 
-/// `quench` minimizes a structure in place and returns its energy, `None` if
-/// it failed.
-fn run_chain(
-    quench: &dyn Fn(&mut [V3]) -> Option<f64>,
-    moves: &Moves,
-    opts: &BasinHoppingOptions,
+/// A chain between two minimizations.
+struct Walk {
     chain: usize,
-    start: &[V3],
-    job: Option<&Ctx>,
-) -> Chain {
-    let kt = GAS_CONSTANT * opts.temperature;
-    let mut cur = start.to_vec();
-    let mut e_cur = f64::INFINITY;
-    let mut x = start.to_vec();
-    let mut pool = Vec::new();
-    let mut n = Counts::default();
-    for hop in 0..=opts.num_hops {
-        if job.is_some_and(|c| c.is_cancelled()) {
-            break;
+    /// Next move; 0 is the minimization of the start.
+    hop: usize,
+    cur: Vec<V3>,
+    e_cur: f64,
+    /// To be minimized between `propose` and `judge`.
+    x: Vec<V3>,
+    pool: Vec<(f64, Vec<V3>)>,
+    counts: Counts,
+}
+
+impl Walk {
+    fn new(chain: usize, start: &[V3]) -> Walk {
+        Walk {
+            chain,
+            hop: 0,
+            cur: start.to_vec(),
+            e_cur: f64::INFINITY,
+            x: start.to_vec(),
+            pool: Vec::new(),
+            counts: Counts::default(),
         }
-        let d = Draws {
+    }
+
+    fn draws(&self, opts: &BasinHoppingOptions) -> Draws {
+        Draws {
             seed: seed32(opts.seed),
-            chain: chain as u32,
-            hop: hop as u32,
-        };
-        if hop > 0 {
-            moves.propose(&cur, &d, &mut x);
+            chain: self.chain as u32,
+            hop: self.hop as u32,
         }
-        let e = quench(&mut x);
-        let intact = e.is_some() && moves.intact(&cur, &x);
-        if hop > 0 {
-            n.hops += 1;
-            n.failed += usize::from(e.is_none());
-            n.structure += usize::from(e.is_some() && !intact);
+    }
+
+    /// Moves; `false` at the end of the chain.
+    fn propose(&mut self, moves: &Moves, opts: &BasinHoppingOptions, job: Option<&Ctx>) -> bool {
+        if self.hop > opts.num_hops || job.is_some_and(|c| c.is_cancelled()) {
+            return false;
+        }
+        if self.hop > 0 {
+            moves.propose(&self.cur, &self.draws(opts), &mut self.x);
+        }
+        true
+    }
+
+    /// Tests the minimized `x` with energy `e` (`None`: failed).
+    fn judge(
+        &mut self,
+        e: Option<f64>,
+        moves: &Moves,
+        opts: &BasinHoppingOptions,
+        job: Option<&Ctx>,
+    ) {
+        let moved = self.hop > 0;
+        let intact = e.is_some() && moves.intact(&self.cur, &self.x);
+        if moved {
+            self.counts.hops += 1;
+            self.counts.failed += usize::from(e.is_none());
+            self.counts.structure += usize::from(e.is_some() && !intact);
         }
         if let (Some(e), true) = (e, intact) {
-            record(&mut pool, opts.keep_per_chain, e, &x);
-            if accept(e - e_cur, d.uniform(ACCEPT_DRAW)[0], kt) {
-                n.accepted += usize::from(hop > 0);
-                e_cur = e;
-                cur.copy_from_slice(&x);
+            record(&mut self.pool, opts.keep_per_chain, e, &self.x);
+            let kt = GAS_CONSTANT * opts.temperature;
+            let u = self.draws(opts).uniform(ACCEPT_DRAW)[0];
+            if accept(e - self.e_cur, u, kt) {
+                self.counts.accepted += usize::from(moved);
+                self.e_cur = e;
+                self.cur.copy_from_slice(&self.x);
             }
         }
         if let Some(ctx) = job {
             ctx.update(|s| {
-                s.hops += usize::from(hop > 0);
+                s.hops += usize::from(moved);
                 if intact {
                     s.best_energy = s.best_energy.min(e.unwrap_or(f64::INFINITY));
                 }
             });
-            if hop > 0 {
+            if moved {
                 ctx.inc_progress();
             }
         }
+        self.hop += 1;
     }
-    Chain { pool, counts: n }
+
+    fn finish(self) -> Chain {
+        Chain {
+            pool: self.pool,
+            counts: self.counts,
+        }
+    }
+}
+
+/// A minimized start with its energy.
+type Quenched = (Vec<V3>, Option<f64>);
+
+/// The start, if all chains have the same: it is minimized only once.
+fn common_start(starts: &[Vec<V3>]) -> Option<&Vec<V3>> {
+    let first = starts.first()?;
+    (starts.len() > 1 && starts.iter().all(|s| s == first)).then_some(first)
+}
+
+fn run_chain(
+    ff: &dyn ForceField,
+    moves: &Moves,
+    opts: &BasinHoppingOptions,
+    mut w: Walk,
+    first: Option<&Quenched>,
+    job: Option<&Ctx>,
+) -> Chain {
+    if let Some((x, e)) = first {
+        w.x.copy_from_slice(x);
+        w.judge(*e, moves, opts, job);
+    }
+    while w.propose(moves, opts, job) {
+        let e = quench(ff, &mut w.x, opts);
+        w.judge(e, moves, opts, job);
+    }
+    w.finish()
 }
 
 pub(crate) fn seed32(seed: u64) -> u32 {
@@ -906,11 +988,17 @@ fn search(
 ) -> Result<BasinHoppingResult> {
     let (moves, starts) = prepare(mol, opts)?;
     let ff = builder.build_dyn(mol, &[])?;
+    let first = common_start(&starts).map(|s| {
+        let mut x = s.clone();
+        let e = quench(&*ff, &mut x, opts);
+        (x, e)
+    });
+    let first = first.as_ref();
     let chains: Vec<Chain> = starts
         .par_iter()
         .enumerate()
         .with_max_len(1)
-        .map(|(c, x)| run_chain(&|x| quench(&*ff, x, opts), &moves, opts, c, x, job))
+        .map(|(c, x)| run_chain(&*ff, &moves, opts, Walk::new(c, x), first, job))
         .collect();
     let cancelled = job.is_some_and(|c| c.is_cancelled());
     Ok(finish(mol, &*ff, &moves, opts, chains, cancelled))
@@ -945,7 +1033,11 @@ pub fn basin_hopping(
 #[cfg(feature = "gpu")]
 const AGGREGATE: usize = 300;
 
-/// One chain after the other, every minimization with the whole GPU.
+/// Chains side by side in these lanes.
+#[cfg(feature = "gpu")]
+const LANES: usize = 8;
+
+/// A few chains at a time, every minimization spread over the GPU.
 #[cfg(feature = "gpu")]
 fn search_aggregate(
     mol: &Molecule,
@@ -956,38 +1048,74 @@ fn search_aggregate(
     gpu: &GpuMinimizer,
     job: Option<&Ctx>,
 ) -> Result<BasinHoppingResult> {
-    let system = Aggregate::new(gpu, ff)?;
+    let system = Aggregate::new(gpu, ff, LANES)?;
     let coarse = AggregateOptions {
         max_iters: opts.hop_max_iters,
         grad_tol: opts.hop_grad_tol,
-        attempts: 1,
         ..Default::default()
     };
-    let quench = |x: &mut [V3]| {
-        let mut pos = to_flat(x);
-        let r = system.minimize(&mut pos, &coarse);
-        x.copy_from_slice(&to_points(&pos));
-        (r.converged && r.energy.is_finite()).then_some(r.energy)
-    };
-    let chains = starts
-        .iter()
-        .enumerate()
-        .map(|(c, x)| run_chain(&quench, moves, opts, c, x, job))
-        .collect();
+    let energy = |r: &AggregateResult| (r.converged && r.energy.is_finite()).then_some(r.energy);
+    let mut first: Option<Quenched> = None;
+    let mut common = common_start(starts);
+    system.run(&coarse, &mut |done| {
+        if let Some(((), x, r)) = done {
+            first = Some((to_points(&x), energy(&r)));
+        }
+        common.take().map(|x| ((), to_flat(x), coarse.max_step))
+    });
+    let mut waiting = starts.iter().enumerate();
+    let mut chains: Vec<(usize, Chain)> = Vec::new();
+    system.run(&coarse, &mut |done| {
+        let mut walk = done.map(|(mut w, pos, r): (Walk, _, AggregateResult)| {
+            w.x.copy_from_slice(&to_points(&pos));
+            w.judge(energy(&r), moves, opts, job);
+            w
+        });
+        loop {
+            let mut w = match walk.take() {
+                Some(w) => w,
+                None => {
+                    let (c, x) = waiting.next()?;
+                    let mut w = Walk::new(c, x);
+                    if let Some((x, e)) = &first {
+                        w.x.copy_from_slice(x);
+                        w.judge(*e, moves, opts, job);
+                    }
+                    w
+                }
+            };
+            if w.propose(moves, opts, job) {
+                let x = to_flat(&w.x);
+                return Some((w, x, coarse.max_step));
+            }
+            chains.push((w.chain, w.finish()));
+        }
+    });
+    chains.sort_by_key(|c| c.0);
+    let chains = chains.into_iter().map(|c| c.1).collect();
     let cancelled = job.is_some_and(|c| c.is_cancelled());
     let fine = AggregateOptions {
         max_iters: opts.minimize.max_iters,
-        attempts: 1,
         ..Default::default()
     };
-    let polish = |pos: &mut [f64]| {
-        let r = system.minimize(pos, &fine);
-        let status = if r.converged {
-            MinimizeStatus::Converged
-        } else {
-            MinimizeStatus::MaxIterations
-        };
-        (r.energy, status)
+    let polish = |v: Vec<Vec<f64>>| {
+        let mut tasks = v.into_iter().enumerate();
+        let mut out = Vec::new();
+        system.run(&fine, &mut |done| {
+            out.extend(done);
+            tasks.next().map(|(k, x)| (k, x, fine.max_step))
+        });
+        out.sort_by_key(|d| d.0);
+        out.into_iter()
+            .map(|(_, x, r)| {
+                let status = if r.converged {
+                    MinimizeStatus::Converged
+                } else {
+                    MinimizeStatus::MaxIterations
+                };
+                (x, r.energy, status)
+            })
+            .collect()
     };
     Ok(finish_with(mol, moves, opts, chains, cancelled, &polish))
 }
@@ -1024,8 +1152,8 @@ fn search_gpu<B: ForceFieldBuilder + 'static>(
 /// exact mode of [`FastBuilder`]. See [`basin_hopping`] for the rest.
 ///
 /// Below 300 atoms all chains run at once, one per workgroup: worthwhile with
-/// hundreds of chains, the GPU is idle otherwise. Larger systems are done one
-/// chain after the other with
+/// hundreds of chains, the GPU is idle otherwise. Of larger systems
+/// a few chains run at a time, with the method of
 /// [`GpuMinimizer::minimize_aggregate`], and the final minimization follows
 /// its convergence test instead of [`BasinHoppingOptions::minimize`]. The same
 /// seed gives the same result on the same device.

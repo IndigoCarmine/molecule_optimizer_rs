@@ -16,23 +16,27 @@ use crate::fast::aggregate::{self, AggregateOptions, AggregateResult, BLOCK_CUTO
 use crate::ff::ForceField;
 use rayon::prelude::*;
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU16, Ordering};
 
 const SHADER: &str = include_str!("shaders/aggregate.wgsl");
 /// L-BFGS memory.
-const M: usize = 10;
+const M: usize = 7;
 /// Vectors per system.
 const NVEC: usize = 4 + 3 * M;
+/// Bytes of the shader's `Ctl`.
+const CTL: usize = size_of::<Head>() + 4 * (2 * M + 2 * M * M);
 /// Dot products per step without new blocks, and atoms per partial sum.
 const NDOT: usize = 5 * M + 1;
 const SLICE: usize = 32;
 /// Invocations per atom in the loops over all pairs.
 const SPLIT: usize = 64;
 /// Evaluations per submission; two submissions are under way at a time.
-const EVALS: usize = 48;
+const EVALS: usize = 40;
 const RUNNING: u32 = 1;
 const CONVERGED: u32 = 2;
+const STALLED: u32 = 4;
+/// Most descents side by side for one call of `minimize_aggregate`.
+const MAX_LANES: usize = 4;
 /// Atoms up to which energies and coordinates fit their integers.
 const MAX_ATOMS: usize = 30_000;
 /// The GPU takes over when no gradient component exceeds this.
@@ -53,11 +57,11 @@ struct ParamsGpu {
     kinds: u32,
     stride: u32,
     max_iters: u32,
-    unit: f32,
     gtol: f32,
-    max_step: f32,
     damping: f32,
     cutoff2: f32,
+    nblk: u32,
+    nred: u32,
     pad: [u32; 3],
 }
 
@@ -78,7 +82,9 @@ struct Head {
     step: f32,
     slope: f32,
     gmax: f32,
-    pad: [u32; 3],
+    unit: f32,
+    fresh: u32,
+    max_step: f32,
 }
 
 const NAMES: [&str; 12] = [
@@ -125,7 +131,7 @@ fn stages(ctx: &GpuContext, form: Form) -> Stages {
             ("RUNNING", Const::U(RUNNING)),
             ("CONVERGED", Const::U(CONVERGED)),
             ("MAX_ITERS", Const::U(3)),
-            ("STALLED", Const::U(4)),
+            ("STALLED", Const::U(STALLED)),
         ]);
         let m = util::module(ctx, "aggregate", &[&h, SHADER, TERMS]);
         NAMES
@@ -297,15 +303,15 @@ fn system(blocks: &Blocks) -> Option<System> {
         blocks: u(head),
         place,
         entries: u(entries),
-        kinds: u(n * NVEC),
+        kinds: 0,
         stride: u(stride),
         // set by `Device::descend`
         max_iters: 0,
-        unit: 0.0,
         gtol: 0.0,
-        max_step: 0.0,
         damping: 0.0,
         cutoff2: (BLOCK_CUTOFF * BLOCK_CUTOFF) as f32,
+        nblk: u(blk),
+        nred: 0,
         pad: [0; 3],
     };
     Some(System {
@@ -323,7 +329,7 @@ pub(crate) struct Aggregate<'a> {
     ff: &'a FastForceField,
     blocks: Blocks<'a>,
     /// `None`: the system does not suit the GPU.
-    device: Option<Mutex<Device>>,
+    device: Option<Device>,
 }
 
 /// Buffers of a system.
@@ -333,70 +339,107 @@ struct Device {
     params: ParamsGpu,
     nterms: usize,
     nentries: usize,
+    /// Descents side by side.
+    lanes: usize,
     uniform: wgpu::Buffer,
     pos: wgpu::Buffer,
     vecs: wgpu::Buffer,
     ctl: wgpu::Buffer,
     group: wgpu::BindGroup,
     back: [wgpu::Buffer; 2],
-    out: wgpu::Buffer,
 }
 
+/// A minimization to do: label, coordinates and longest step.
+pub(crate) type Task<T> = (T, Vec<f64>, f64);
+/// A minimization done.
+pub(crate) type Done<T> = (T, Vec<f64>, AggregateResult);
+
 impl<'a> Aggregate<'a> {
-    pub fn new(gpu: &GpuMinimizer, ff: &'a FastForceField) -> Result<Aggregate<'a>> {
+    /// `lanes`: minimizations that run side by side, which use the GPU better.
+    pub fn new(gpu: &GpuMinimizer, ff: &'a FastForceField, lanes: usize) -> Result<Aggregate<'a>> {
         let blocks = Blocks::new(ff)?;
         let device = if blocks.place.len() <= MAX_ATOMS {
-            system(&blocks).and_then(|s| Device::new(gpu, &blocks, s))
+            system(&blocks).and_then(|s| Device::new(gpu, &blocks, s, lanes))
         } else {
             None
         };
-        Ok(Aggregate {
-            ff,
-            blocks,
-            device: device.map(Mutex::new),
-        })
+        Ok(Aggregate { ff, blocks, device })
     }
 
-    pub fn minimize(&self, pos: &mut [f64], opts: &AggregateOptions) -> AggregateResult {
-        aggregate::best_of(pos, opts, |x, o| self.descend(x, o))
-    }
-
-    fn descend(&self, pos: &mut [f64], opts: &AggregateOptions) -> AggregateResult {
-        let mut before = (0, 0);
-        if let Some(device) = &self.device {
-            let mut g = vec![0.0; pos.len()];
-            let e = self.ff.energy_grad(pos, &mut g);
-            before.1 += 1;
-            // clashes would exceed the range of the integers
-            if e.is_finite() && aggregate::largest(&g) > TAME {
-                let tame = AggregateOptions {
-                    grad_tol: TAME.max(opts.grad_tol),
-                    ..opts.clone()
-                };
-                let r = aggregate::descend(self.ff, &self.blocks, pos, &tame);
-                before = (r.iterations, before.1 + r.evaluations);
-            }
-            if e.is_finite() && before.0 < opts.max_iters {
-                let left = AggregateOptions {
-                    max_iters: opts.max_iters - before.0,
-                    ..opts.clone()
-                };
-                let d = device.lock().unwrap_or_else(|e| e.into_inner());
-                let h = d.descend(pos, &left, None);
-                before.0 += h.iter as usize;
-                before.1 += h.evals as usize;
-            }
-        }
-        let rest = AggregateOptions {
-            max_iters: opts.max_iters.saturating_sub(before.0),
-            ..opts.clone()
+    /// Minimizes what `next` returns until it returns `None` for every lane.
+    /// `next` gets the result of the lane that asks (`None`: a first task).
+    pub fn run<T>(
+        &self,
+        opts: &AggregateOptions,
+        next: &mut dyn FnMut(Option<Done<T>>) -> Option<Task<T>>,
+    ) {
+        let finish = |(label, mut x, max_step): Task<T>, before: (usize, usize)| {
+            let rest = AggregateOptions {
+                max_iters: opts.max_iters.saturating_sub(before.0),
+                max_step,
+                ..opts.clone()
+            };
+            let r = aggregate::descend(self.ff, &self.blocks, &mut x, &rest);
+            let r = AggregateResult {
+                iterations: r.iterations + before.0,
+                evaluations: r.evaluations + before.1,
+                ..r
+            };
+            (label, x, r)
         };
-        let r = aggregate::descend(self.ff, &self.blocks, pos, &rest);
-        AggregateResult {
-            iterations: r.iterations + before.0,
-            evaluations: r.evaluations + before.1,
-            ..r
-        }
+        let Some(device) = &self.device else {
+            let mut task = next(None);
+            while let Some(t) = task {
+                task = next(Some(finish(t, (0, 0))));
+            }
+            return;
+        };
+        // label, longest step, iterations and evaluations before the GPU
+        type Lane<T> = Option<(T, f64, (usize, usize))>;
+        let mut lanes: Vec<Lane<T>> = (0..device.lanes).map(|_| None).collect();
+        device.run(opts, false, &mut |lane, done| {
+            let mut result = done.map(|(h, x, _)| {
+                let (label, max_step, before) = lanes[lane].take().expect("lane in use");
+                let made = (h.iter as usize, before.1 + h.evals as usize);
+                finish((label, x, max_step), made)
+            });
+            loop {
+                let (label, mut x, max_step) = next(result.take())?;
+                let mut before = (0, 1);
+                let mut g = vec![0.0; x.len()];
+                let e = self.ff.energy_grad(&x, &mut g);
+                // clashes would exceed the range of the integers
+                if e.is_finite() && aggregate::largest(&g) > TAME {
+                    let tame = AggregateOptions {
+                        grad_tol: TAME.max(opts.grad_tol),
+                        max_step,
+                        ..opts.clone()
+                    };
+                    let r = aggregate::descend(self.ff, &self.blocks, &mut x, &tame);
+                    before = (r.iterations, 1 + r.evaluations);
+                }
+                if !e.is_finite() || before.0 >= opts.max_iters {
+                    result = Some(finish((label, x, max_step), before));
+                    continue;
+                }
+                lanes[lane] = Some((label, max_step, before));
+                return Some((x, max_step, before.0));
+            }
+        });
+    }
+
+    /// Minimizes `pos`; see [`AggregateOptions::attempts`].
+    pub fn minimize(&self, pos: &mut [f64], opts: &AggregateOptions) -> AggregateResult {
+        let start = pos.to_vec();
+        let mut steps = aggregate::attempts(opts);
+        let mut all = Vec::new();
+        self.run(opts, &mut |done| {
+            all.extend(done);
+            steps.next().map(|(k, s)| (k, start.clone(), s))
+        });
+        // the order in which they end does not matter
+        all.sort_by_key(|d| d.0);
+        aggregate::lowest(pos, all.into_iter().map(|d| (d.1, d.2)))
     }
 }
 
@@ -410,7 +453,8 @@ impl GpuMinimizer {
     /// `f64` and also takes over what the GPU cannot do: more than 30,000
     /// atoms, more than 65,000 different kinds of atom pairs (a large
     /// molecule in which every atom has its own charge) or too little GPU
-    /// memory. [`AggregateOptions::memory`] is always 10 on the GPU.
+    /// memory. [`AggregateOptions::memory`] is always 7 on the GPU.
+    /// The attempts run side by side.
     ///
     /// ```no_run
     /// use molecule_optimizer_rs::fast::aggregate::AggregateOptions;
@@ -433,24 +477,32 @@ impl GpuMinimizer {
         opts: &AggregateOptions,
     ) -> Result<AggregateResult> {
         aggregate::check(ff, pos)?;
-        Ok(Aggregate::new(self, ff)?.minimize(pos, opts))
+        Ok(Aggregate::new(self, ff, opts.attempts.clamp(1, MAX_LANES))?.minimize(pos, opts))
     }
 }
 
 impl Device {
     /// `None` if the system does not fit.
-    fn new(gpu: &GpuMinimizer, blocks: &Blocks, sys: System) -> Option<Device> {
+    fn new(gpu: &GpuMinimizer, blocks: &Blocks, mut sys: System, lanes: usize) -> Option<Device> {
         let ctx = &gpu.ctx;
         let n = blocks.place.len();
         let limit = ctx
             .limits()
             .max_buffer_size
             .min(ctx.limits().max_storage_buffer_binding_size);
-        let nvecs = 16 * (n * NVEC + sys.kinds.len());
-        let most = [4 * sys.tables.idx.len(), 4 * sys.blk, nvecs];
-        if most.iter().any(|&b| b as u64 > limit) {
+        if 4 * sys.tables.idx.len() as u64 > limit {
             return None;
         }
+        // as many lanes as fit
+        let fits = |lanes: usize| {
+            let vecs = 16 * (lanes * n * NVEC + sys.kinds.len());
+            (4 * lanes * sys.blk).max(vecs) as u64 <= limit
+        };
+        let lanes = (1..=lanes).rev().find(|&l| fits(l))?;
+        // partial sums of `dots`, or one per atom
+        let nred = (n.div_ceil(SLICE) * (NDOT + M * M)).max(n);
+        sys.params.nred = u(nred);
+        sys.params.kinds = u(lanes * n * NVEC);
         let stages = {
             let mut p = gpu.agg_pipes.lock().unwrap_or_else(|e| e.into_inner());
             p[blocks.form as usize]
@@ -460,18 +512,23 @@ impl Device {
         let uniform = util::uniform(ctx, "aggregate params", size_of::<ParamsGpu>());
         let idx = upload(ctx, "aggregate idx", &sys.tables.idx);
         let par = upload(ctx, "aggregate par", &sys.tables.par);
-        let pos = util::storage(ctx, "aggregate pos", 32 * n);
-        let vecs = util::storage(ctx, "aggregate vecs", nvecs);
+        let pos = util::storage(ctx, "aggregate pos", 32 * n * lanes);
+        let vecs = util::storage(
+            ctx,
+            "aggregate vecs",
+            16 * (lanes * n * NVEC + sys.kinds.len()),
+        );
         let kinds = bytemuck::cast_slice(&sys.kinds);
         ctx.queue()
-            .write_buffer(&vecs, 16 * (n * NVEC) as u64, kinds);
-        let slots = util::storage(ctx, "aggregate slots", 32 * sys.params.nslots as usize);
-        let blk = util::storage(ctx, "aggregate blocks", 4 * sys.blk);
-        // partial sums of `dots`, or one per atom
-        let nred = (n.div_ceil(SLICE) * (NDOT + M * M)).max(n);
-        let red = util::storage(ctx, "aggregate sums", 16 * nred);
-        let head = size_of::<Head>();
-        let ctl = util::storage(ctx, "aggregate ctl", head + 4 * (2 * M + 2 * M * M));
+            .write_buffer(&vecs, 16 * u64::from(sys.params.kinds), kinds);
+        let slots = util::storage(
+            ctx,
+            "aggregate slots",
+            32 * lanes * sys.params.nslots as usize,
+        );
+        let blk = util::storage(ctx, "aggregate blocks", 4 * lanes * sys.blk);
+        let red = util::storage(ctx, "aggregate sums", 16 * lanes * nred);
+        let ctl = util::storage(ctx, "aggregate ctl", lanes * CTL);
         let group = util::seq_bind_group(
             ctx,
             "aggregate",
@@ -484,13 +541,13 @@ impl Device {
             params: sys.params,
             nterms: sys.nterms,
             nentries: sys.nentries,
+            lanes,
             uniform,
             pos,
             vecs,
             ctl,
             group,
-            back: [0, 1].map(|_| util::readback(ctx, "aggregate readback", head)),
-            out: util::readback(ctx, "aggregate result", 32 * n),
+            back: [0, 1].map(|_| util::readback(ctx, "aggregate readback", lanes * (CTL + 48 * n))),
         })
     }
 
@@ -509,8 +566,9 @@ impl Device {
         }
     }
 
-    /// Records and submits `evals` evaluations, `first` = number of the first.
-    fn submit(&self, to: &wgpu::Buffer, first: usize, evals: usize, refresh: usize) {
+    /// Records and submits `evals` evaluations of every lane and copies the
+    /// state to `to`: control records, positions and (`probe`) gradients.
+    fn submit(&self, to: &wgpu::Buffer, evals: usize, refresh: usize, probe: bool) {
         let mut enc = self
             .ctx
             .device()
@@ -518,7 +576,7 @@ impl Device {
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
             pass.set_bind_group(0, &self.group, &[]);
-            for i in first..first + evals {
+            for i in 0..evals {
                 let all = i % refresh.max(1) == 0;
                 for (k, p) in self.stages.pipes[usize::from(all)].iter().enumerate() {
                     if !all && RENEW.contains(&k) {
@@ -527,24 +585,29 @@ impl Device {
                     let [x, y] = self.groups(k, all);
                     if x * y > 0 {
                         pass.set_pipeline(p);
-                        pass.dispatch_workgroups(x, y, 1);
+                        pass.dispatch_workgroups(x, y, self.lanes as u32);
                     }
                 }
             }
         }
-        enc.copy_buffer_to_buffer(&self.ctl, 0, to, 0, size_of::<Head>() as u64);
+        let (n, ctl) = (self.params.n as usize, (self.lanes * CTL) as u64);
+        let size = (32 * n * self.lanes) as u64;
+        enc.copy_buffer_to_buffer(&self.ctl, 0, to, 0, ctl);
+        enc.copy_buffer_to_buffer(&self.pos, 0, to, ctl, size);
+        if probe {
+            // the two gradients of the first lane
+            let g = (32 * n).min(16 * n * self.lanes) as u64;
+            enc.copy_buffer_to_buffer(&self.vecs, 0, to, ctl + size, g);
+        }
         self.ctx.queue().submit([enc.finish()]);
     }
 
-    /// Minimizes as far as `f32` gets. `probe`: only evaluates and returns
-    /// the gradient there.
-    fn descend(
+    /// Starts a task of [`LaneFn`] in a lane; returns origin and unit of its positions.
+    fn start(
         &self,
-        pos: &mut [f64],
-        opts: &AggregateOptions,
-        probe: Option<&mut Vec<f32>>,
-    ) -> Head {
-        let ctx = &self.ctx;
+        lane: usize,
+        (pos, max_step, iter): &(Vec<f64>, f64, usize),
+    ) -> ([f64; 3], f64) {
         let n = pos.len() / 3;
         let mut center = [0.0; 3];
         for a in pos.as_chunks::<3>().0 {
@@ -567,61 +630,112 @@ impl Device {
             })
             .collect();
         x.extend_from_within(..);
+        let q = self.ctx.queue();
+        q.write_buffer(&self.pos, (32 * n * lane) as u64, bytemuck::cast_slice(&x));
+        self.reset(
+            lane,
+            Head {
+                status: NEW,
+                unit: unit as f32,
+                max_step: *max_step as f32,
+                iter: u(*iter),
+                ..bytemuck::Zeroable::zeroed()
+            },
+        );
+        (center, unit)
+    }
+
+    fn reset(&self, lane: usize, head: Head) {
+        let mut c = vec![0u8; CTL];
+        c[..size_of::<Head>()].copy_from_slice(bytemuck::bytes_of(&head));
+        self.ctx
+            .queue()
+            .write_buffer(&self.ctl, (lane * CTL) as u64, &c);
+    }
+
+    /// Minimizes as far as `f32` gets what `next(lane, result of the lane)`
+    /// returns (coordinates, longest step, iterations made before); a lane goes on with its next task
+    /// while the others work. The path of a task does not depend on the
+    /// others. `probe`: only evaluates (one lane) and returns the gradient.
+    fn run(&self, opts: &AggregateOptions, probe: bool, next: &mut LaneFn<'_>) {
+        let n = self.params.n as usize;
         let params = ParamsGpu {
-            unit: unit as f32,
             max_iters: opts.max_iters.min(u32::MAX as usize) as u32,
-            gtol: if probe.is_some() {
+            gtol: if probe {
                 f32::INFINITY
             } else {
                 (0.8 * opts.grad_tol) as f32
             },
-            max_step: opts.max_step as f32,
             damping: opts.damping as f32,
             ..self.params
         };
-        let q = ctx.queue();
+        let q = self.ctx.queue();
         q.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&params));
-        q.write_buffer(&self.pos, 0, bytemuck::cast_slice(&x));
-        q.write_buffer(&self.ctl, 0, &vec![0; self.ctl.size() as usize]);
-        let evals = if probe.is_some() { 1 } else { EVALS };
-        self.submit(&self.back[0], 0, evals, opts.refresh);
-        let mut done = evals;
-        let mut k = 0;
-        let h = loop {
-            self.submit(&self.back[1 - k], done, evals, opts.refresh);
-            done += evals;
-            util::map_blocking(ctx, &self.back[k], size_of::<Head>());
-            let mut h = [<Head as bytemuck::Zeroable>::zeroed()];
-            util::read_mapped(&self.back[k], 0, &mut h);
-            self.back[k].unmap();
-            if h[0].status > RUNNING {
-                break h[0];
+        // origin, unit and first submission of the task of every lane
+        let mut lanes = Vec::new();
+        for lane in 0..self.lanes {
+            let task = next(lane, None);
+            if task.is_none() {
+                let idle = Head {
+                    status: STALLED,
+                    ..bytemuck::Zeroable::zeroed()
+                };
+                self.reset(lane, idle);
             }
-            k = 1 - k;
-        };
-        // current structure (and the gradient there)
-        let size = 16 * n as u64;
-        let at = size * u64::from(h.cur);
-        let mut enc = ctx.device().create_command_encoder(&Default::default());
-        enc.copy_buffer_to_buffer(&self.pos, at, &self.out, 0, size);
-        enc.copy_buffer_to_buffer(&self.vecs, at, &self.out, size, size);
-        ctx.queue().submit([enc.finish()]);
-        util::map_blocking(ctx, &self.out, 32 * n);
-        let x = &mut x[..n];
-        util::read_mapped(&self.out, 0, x);
-        if let Some(g) = probe {
-            g.resize(4 * n, 0.0);
-            util::read_mapped(&self.out, 16 * n, g);
+            lanes.push(task.map(|t| (self.start(lane, &t), 0)));
         }
-        self.out.unmap();
-        for (a, x) in pos.as_chunks_mut::<3>().0.iter_mut().zip(x) {
-            for d in 0..3 {
-                a[d] = f64::from(x[d]) * unit + center[d];
+        let evals = if probe { 1 } else { EVALS };
+        let send = |k: usize| self.submit(&self.back[k % 2], evals, opts.refresh, probe);
+        if lanes.iter().all(Option::is_none) {
+            return;
+        }
+        send(0);
+        send(1);
+        let bytes = self.lanes * (CTL + 48 * n);
+        let mut x = vec![[0i32; 4]; n];
+        for k in 0.. {
+            let back = &self.back[k % 2];
+            util::map_blocking(&self.ctx, back, bytes);
+            let mut ready = Vec::new();
+            for (lane, state) in lanes.iter().enumerate() {
+                let Some(((center, unit), first)) = *state else {
+                    continue;
+                };
+                let mut h = [<Head as bytemuck::Zeroable>::zeroed()];
+                util::read_mapped(back, lane * CTL, &mut h);
+                // (submission k may still show the task before)
+                if k < first || h[0].status <= RUNNING {
+                    continue;
+                }
+                let cur = h[0].cur as usize;
+                util::read_mapped(back, self.lanes * CTL + 16 * n * (2 * lane + cur), &mut x);
+                let pos = x
+                    .iter()
+                    .flat_map(|a| [0, 1, 2].map(|d| f64::from(a[d]) * unit + center[d]))
+                    .collect();
+                let mut g = Vec::new();
+                if probe {
+                    g.resize(4 * n, 0.0f32);
+                    util::read_mapped(back, self.lanes * (CTL + 32 * n) + 16 * n * cur, &mut g);
+                }
+                ready.push((lane, h[0], pos, g));
             }
+            back.unmap();
+            for (lane, h, pos, g) in ready {
+                // the next submission is number k + 2
+                lanes[lane] = next(lane, Some((h, pos, g))).map(|t| (self.start(lane, &t), k + 2));
+            }
+            if lanes.iter().all(Option::is_none) {
+                return;
+            }
+            send(k);
         }
-        h
     }
 }
+
+/// See [`Device::run`]: state, coordinates and gradient of a finished task.
+type LaneFn<'f> =
+    dyn FnMut(usize, Option<(Head, Vec<f64>, Vec<f32>)>) -> Option<(Vec<f64>, f64, usize)> + 'f;
 
 /// Workgroups as a grid within the limits of a dispatch.
 fn grid(groups: usize) -> [u32; 2] {
@@ -680,10 +794,20 @@ mod tests {
         let opts = AggregateOptions::default();
         let mut x = mol.flat_coords();
         let mut g = Vec::new();
-        let a = Aggregate::new(gpu, &ff).unwrap();
-        let device = a.device.as_ref().unwrap().lock().unwrap();
-        let h = device.descend(&mut x, &opts, Some(&mut g));
-        drop(device);
+        let a = Aggregate::new(gpu, &ff, 2).unwrap();
+        let mut start = Some(x.clone());
+        let mut state = None;
+        a.device
+            .as_ref()
+            .unwrap()
+            .run(&opts, true, &mut |lane, done| {
+                if let Some((h, pos, grad)) = done {
+                    (x, g) = (pos, grad);
+                    state = Some(h);
+                }
+                start.take_if(|_| lane == 0).map(|x| (x, 0.3, 0))
+            });
+        let h = state.unwrap();
         let mut r = vec![0.0; x.len()];
         let e = ff.energy_grad(&x, &mut r);
         let eg = (f64::from(h.e_hi) * 65536.0 + f64::from(h.e_lo)) / 1048576.0;

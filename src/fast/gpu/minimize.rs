@@ -15,10 +15,11 @@ use super::GpuContext;
 use super::util::{self, Bind, Const};
 use crate::error::{Error, Result};
 use crate::fast::FastForceField;
-use crate::fast::bonded::Bonded;
 use crate::ff::ForceField;
+use crate::ff::gaff::{CoulombContrib, FourierTorsionContrib, HarmonicAngleContrib};
 use crate::optim::{MinimizeOptions, MinimizeStatus, NoObserver, minimize_with};
 use rayon::prelude::*;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 
 const WGSL: &str = include_str!("shaders/minimize.wgsl");
@@ -29,7 +30,7 @@ const LARGE: usize = 30;
 /// Vectors per structure (x, g, trial x, trial g, direction, H g, twice s
 /// and H y).
 const NVEC: usize = 10;
-/// Term kinds of MMFF (UFF has four and leaves the last one empty).
+/// Most term kinds of a force field (MMFF; the others leave some empty).
 const NKIND: usize = 5;
 /// Evaluations per submission (keeps each one far below driver time limits).
 const EVALS: u32 = 40;
@@ -137,62 +138,172 @@ fn u(x: usize) -> u32 {
     u32::try_from(x).expect("GPU table exceeds u32")
 }
 
-/// Atoms and parameters of one term table.
-type Kind<'a> = (Vec<&'a [u32]>, Vec<&'a [f64]>);
+/// Functional forms, one shader variant each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Form {
+    Uff,
+    Mmff,
+    Gaff,
+}
 
-fn kinds(b: &Bonded, mmff: bool) -> Vec<Kind<'_>> {
-    if mmff {
-        let (s, a, t, o, d) = (
-            &b.mmff_bonds,
-            &b.mmff_angles,
-            &b.mmff_stbn,
-            &b.mmff_oops,
-            &b.mmff_torsions,
+/// Terms of GAFF that have no table in the fast force field.
+#[derive(Default)]
+struct GaffTerms {
+    angles: [Vec<u32>; 3],
+    /// k, theta0
+    angle_par: [Vec<f64>; 2],
+    torsions: [Vec<u32>; 4],
+    /// k, cos(phase), periodicity
+    torsion_par: [Vec<f64>; 3],
+    /// Charge products.
+    coulomb: HashMap<(u32, u32), f64>,
+}
+
+/// Force field of one or more structures, ready to be packed.
+struct Source<'a> {
+    ff: &'a FastForceField,
+    gaff: GaffTerms,
+    /// `None`: only bonds and Lennard-Jones pairs, which UFF and GAFF share.
+    form: Option<Form>,
+}
+
+impl<'a> Source<'a> {
+    /// `None` if the force field has terms the shader does not know.
+    fn new(ff: &'a FastForceField) -> Option<Source<'a>> {
+        let opaque = ff.exact_opaque()?;
+        let mut g = GaffTerms::default();
+        let mut known = true;
+        for c in &opaque {
+            c.visit_terms(&mut |a| {
+                if let Some(t) = a.and_then(|a| a.downcast_ref::<HarmonicAngleContrib>()) {
+                    for (v, i) in g.angles.iter_mut().zip(t.idx) {
+                        v.push(u(i));
+                    }
+                    g.angle_par[0].push(t.force_constant);
+                    g.angle_par[1].push(t.theta0);
+                } else if let Some(t) = a.and_then(|a| a.downcast_ref::<FourierTorsionContrib>()) {
+                    for (v, i) in g.torsions.iter_mut().zip(t.idx) {
+                        v.push(u(i));
+                    }
+                    g.torsion_par[0].push(t.force_constant);
+                    g.torsion_par[1].push(t.cos_phase);
+                    g.torsion_par[2].push(f64::from(t.periodicity));
+                } else if let Some(t) = a.and_then(|a| a.downcast_ref::<CoulombContrib>()) {
+                    let (i, j) = (u(t.idx1.min(t.idx2)), u(t.idx1.max(t.idx2)));
+                    *g.coulomb.entry((i, j)).or_default() += t.qq;
+                } else {
+                    known = false;
+                }
+            });
+        }
+        let b = ff.bonded();
+        let mmff = b.mmff_bonds.a.len() + b.mmff_angles.a.len() > 0
+            || ff.exact_nonbonded().is_some_and(|nb| nb.is_mmff());
+        let uff = b.uff_angles.a.len() + b.uff_torsions.a.len() + b.uff_inversions.a.len() > 0;
+        let form = match (mmff, uff, !opaque.is_empty()) {
+            (true, false, false) => Some(Form::Mmff),
+            (false, true, false) => Some(Form::Uff),
+            (false, false, true) => Some(Form::Gaff),
+            (false, false, false) => None,
+            _ => return None,
+        };
+        known.then_some(Source { ff, gaff: g, form })
+    }
+
+    /// Atoms and parameters of every term table, in the shader's order.
+    fn kinds(&self, form: Form) -> Vec<Kind<'_>> {
+        let b = self.ff.bonded();
+        let bonds = (
+            vec![&b.uff_bonds.a[..], &b.uff_bonds.b],
+            vec![&b.uff_bonds.r0[..], &b.uff_bonds.k],
         );
-        vec![
-            (vec![&s.a, &s.b], vec![&s.r0, &s.kb]),
-            (vec![&a.a, &a.b, &a.c], vec![&a.theta0, &a.ka, &a.lin]),
-            (
-                vec![&t.a, &t.b, &t.c],
-                vec![&t.r1, &t.r2, &t.theta0, &t.k1, &t.k2],
-            ),
-            (vec![&o.a, &o.b, &o.c, &o.d], vec![&o.koop]),
-            (vec![&d.a, &d.b, &d.c, &d.d], vec![&d.v1, &d.v2, &d.v3]),
-        ]
-    } else {
-        let (s, a, d, i) = (
-            &b.uff_bonds,
-            &b.uff_angles,
-            &b.uff_torsions,
-            &b.uff_inversions,
-        );
-        vec![
-            (vec![&s.a, &s.b], vec![&s.r0, &s.k]),
-            (
-                vec![&a.a, &a.b, &a.c],
-                vec![&a.fc, &a.c0, &a.c1, &a.c2, &a.theta0, &a.ord],
-            ),
-            (
-                vec![&d.a, &d.b, &d.c, &d.d],
-                vec![&d.half_fc, &d.cos_term, &d.ord],
-            ),
-            (
-                vec![&i.a, &i.b, &i.c, &i.d],
-                vec![&i.fc, &i.c0, &i.c1, &i.c2],
-            ),
-        ]
+        match form {
+            Form::Mmff => {
+                let (s, a, t, o, d) = (
+                    &b.mmff_bonds,
+                    &b.mmff_angles,
+                    &b.mmff_stbn,
+                    &b.mmff_oops,
+                    &b.mmff_torsions,
+                );
+                vec![
+                    (vec![&s.a, &s.b], vec![&s.r0, &s.kb]),
+                    (vec![&a.a, &a.b, &a.c], vec![&a.theta0, &a.ka, &a.lin]),
+                    (
+                        vec![&t.a, &t.b, &t.c],
+                        vec![&t.r1, &t.r2, &t.theta0, &t.k1, &t.k2],
+                    ),
+                    (vec![&o.a, &o.b, &o.c, &o.d], vec![&o.koop]),
+                    (vec![&d.a, &d.b, &d.c, &d.d], vec![&d.v1, &d.v2, &d.v3]),
+                ]
+            }
+            Form::Uff => {
+                let (a, d, i) = (&b.uff_angles, &b.uff_torsions, &b.uff_inversions);
+                vec![
+                    bonds,
+                    (
+                        vec![&a.a, &a.b, &a.c],
+                        vec![&a.fc, &a.c0, &a.c1, &a.c2, &a.theta0, &a.ord],
+                    ),
+                    (
+                        vec![&d.a, &d.b, &d.c, &d.d],
+                        vec![&d.half_fc, &d.cos_term, &d.ord],
+                    ),
+                    (
+                        vec![&i.a, &i.b, &i.c, &i.d],
+                        vec![&i.fc, &i.c0, &i.c1, &i.c2],
+                    ),
+                ]
+            }
+            Form::Gaff => {
+                fn all<T>(v: &[Vec<T>]) -> Vec<&[T]> {
+                    v.iter().map(|x| &x[..]).collect()
+                }
+                let g = &self.gaff;
+                vec![
+                    bonds,
+                    (all(&g.angles), all(&g.angle_par)),
+                    (all(&g.torsions), all(&g.torsion_par)),
+                ]
+            }
+        }
+    }
+
+    /// Calls `f(i, j, flag, parameters)` for every nonbonded pair.
+    fn pairs(&self, form: Form, mut f: impl FnMut(u32, u32, bool, [f64; 3])) {
+        let nb = self.ff.exact_nonbonded();
+        if form != Form::Gaff {
+            if let Some(nb) = nb {
+                nb.for_each_pair(f);
+            }
+            return;
+        }
+        // one entry per pair with both of its parts
+        let mut charges: BTreeMap<_, _> = self.gaff.coulomb.iter().map(|(k, v)| (*k, *v)).collect();
+        if let Some(nb) = nb {
+            nb.for_each_pair(|i, j, _, [x, d, _]| {
+                let qq = charges.remove(&(i.min(j), i.max(j))).unwrap_or(0.0);
+                f(i, j, false, [x, d, qq]);
+            });
+        }
+        for ((i, j), qq) in charges {
+            f(i, j, false, [1.0, 0.0, qq]);
+        }
     }
 }
 
+/// Atoms and parameters of one term table.
+type Kind<'a> = (Vec<&'a [u32]>, Vec<&'a [f64]>);
+
 impl Tables {
-    fn pack(&mut self, ff: &FastForceField, mmff: bool) -> Packed {
-        let n = ff.num_points();
+    fn pack(&mut self, src: &Source, form: Form) -> Packed {
+        let n = src.ff.num_points();
         let hdr = self.idx.len();
         self.idx.resize(hdr + 4 + 6 * NKIND, 0);
         self.idx[hdr] = u(n);
         let mut incident: Vec<Vec<u32>> = vec![Vec::new(); n];
         let mut nslots = 0;
-        for (k, (atoms, params)) in kinds(ff.bonded(), mmff).iter().enumerate() {
+        for (k, (atoms, params)) in src.kinds(form).iter().enumerate() {
             let cnt = atoms[0].len();
             let h = hdr + 4 + 6 * k;
             let rec = [
@@ -219,14 +330,12 @@ impl Tables {
         self.push_rows(&incident);
         // pair list, each pair in the rows of both atoms
         let mut rows: Vec<Vec<(u32, [f32; 3])>> = vec![Vec::new(); n];
-        if let Some(nb) = ff.exact_nonbonded() {
-            nb.for_each_pair(|i, j, flag, p| {
-                let p = p.map(|x| x as f32);
-                let f = u32::from(flag) << 31;
-                rows[i as usize].push((j | f, p));
-                rows[j as usize].push((i | f, p));
-            });
-        }
+        src.pairs(form, |i, j, flag, p| {
+            let p = p.map(|x| x as f32);
+            let f = u32::from(flag) << 31;
+            rows[i as usize].push((j | f, p));
+            rows[j as usize].push((i | f, p));
+        });
         self.idx[hdr + 2] = u(self.idx.len());
         self.idx[hdr + 3] = u(self.par.len());
         let js: Vec<Vec<u32>> = rows
@@ -257,7 +366,7 @@ impl Tables {
 ///
 /// Made for conformers and libraries of drug-like molecules (hundreds of
 /// structures or more per call); a single molecule is faster on the CPU.
-/// UFF and MMFF94(s) without constraints are supported.
+/// UFF, MMFF94(s) and GAFF without constraints are supported.
 ///
 /// The path differs from the CPU minimizers, so a structure can end in
 /// another local minimum, and the convergence test is on the plain gradient.
@@ -282,9 +391,9 @@ impl Tables {
 pub struct GpuMinimizer {
     ctx: GpuContext,
     layout: wgpu::BindGroupLayout,
-    /// Pipelines (small, large molecules) for UFF and MMFF, compiled on first
-    /// use.
-    pipes: Mutex<[Option<[wgpu::ComputePipeline; 2]>; 2]>,
+    /// Pipelines (small, large molecules) of every [`Form`], compiled on
+    /// first use.
+    pipes: Mutex<[Option<[wgpu::ComputePipeline; 2]>; 3]>,
 }
 
 impl std::fmt::Debug for GpuMinimizer {
@@ -295,12 +404,6 @@ impl std::fmt::Debug for GpuMinimizer {
     }
 }
 
-fn is_mmff(ff: &FastForceField) -> bool {
-    let b = ff.bonded();
-    b.mmff_bonds.a.len() + b.mmff_angles.a.len() > 0
-        || ff.exact_nonbonded().is_some_and(|nb| nb.is_mmff())
-}
-
 impl GpuMinimizer {
     pub fn new(ctx: &GpuContext) -> GpuMinimizer {
         let mut kinds = vec![Bind::Uniform];
@@ -309,19 +412,20 @@ impl GpuMinimizer {
         GpuMinimizer {
             layout: util::seq_layout(ctx, "minimize", &kinds),
             ctx: ctx.clone(),
-            pipes: Mutex::new([None, None]),
+            pipes: Mutex::new([None, None, None]),
         }
     }
 
-    fn pipelines(&self, mmff: bool) -> [wgpu::ComputePipeline; 2] {
+    fn pipelines(&self, form: Form) -> [wgpu::ComputePipeline; 2] {
         let mut p = self.pipes.lock().unwrap_or_else(|e| e.into_inner());
-        p[usize::from(mmff)]
+        p[form as usize]
             .get_or_insert_with(|| {
                 WG.map(|wg| {
                     let header = util::header(&[
                         ("WG", Const::U(wg)),
                         ("NKIND", Const::U(NKIND as u32)),
-                        ("MMFF", Const::B(mmff)),
+                        ("MMFF", Const::B(form == Form::Mmff)),
+                        ("GAFF", Const::B(form == Form::Gaff)),
                         ("NEW", Const::U(NEW)),
                         ("RUNNING", Const::U(RUNNING)),
                         ("CONVERGED", Const::U(CONVERGED)),
@@ -419,14 +523,13 @@ impl GpuMinimizer {
         vector: usize,
         mut sink: impl FnMut(&CtlGpu, &[f64; 3], &[[f32; 4]]),
     ) -> Result<()> {
-        let Some(&(first, _)) = systems.first() else {
+        if systems.is_empty() {
             return Ok(());
-        };
-        let mmff = is_mmff(first);
-        let mut tables = Tables::default();
-        let mut packed: Vec<Packed> = Vec::new();
-        let mut known: std::collections::HashMap<*const FastForceField, usize> = Default::default();
+        }
+        let mut sources: Vec<Source> = Vec::new();
+        let mut known: HashMap<*const FastForceField, usize> = HashMap::new();
         let mut which = Vec::with_capacity(systems.len());
+        let mut form = None;
         for &(ff, pos) in systems {
             if pos.len() != 3 * ff.num_points() || ff.num_points() == 0 {
                 return Err(Error::InvalidArgument(
@@ -436,20 +539,25 @@ impl GpuMinimizer {
             let t = match known.get(&std::ptr::from_ref(ff)) {
                 Some(&t) => t,
                 None => {
-                    if !ff.is_plain_exact() || is_mmff(ff) != mmff {
-                        return Err(Error::InvalidArgument(
-                            "GpuMinimizer needs UFF or MMFF force fields (one kind per call) \
-                             in exact mode, without constraints or custom terms"
-                                .into(),
-                        ));
-                    }
-                    packed.push(tables.pack(ff, mmff));
-                    known.insert(ff, packed.len() - 1);
-                    packed.len() - 1
+                    let src = Source::new(ff)
+                        .filter(|s| s.form.is_none() || form.is_none() || s.form == form)
+                        .ok_or_else(|| {
+                            Error::InvalidArgument(
+                                "GpuMinimizer needs UFF, MMFF or GAFF force fields (one kind                                  per call) in exact mode, without constraints or custom terms"
+                                    .into(),
+                            )
+                        })?;
+                    form = form.or(src.form);
+                    sources.push(src);
+                    known.insert(ff, sources.len() - 1);
+                    sources.len() - 1
                 }
             };
             which.push(t);
         }
+        let form = form.unwrap_or(Form::Uff);
+        let mut tables = Tables::default();
+        let packed: Vec<Packed> = sources.iter().map(|s| tables.pack(s, form)).collect();
         let ctx = &self.ctx;
         let lim = ctx
             .limits()
@@ -502,7 +610,7 @@ impl GpuMinimizer {
                 recs,
                 &len,
                 &tab,
-                mmff,
+                form,
                 opts,
                 vector,
                 &mut sink,
@@ -519,7 +627,7 @@ impl GpuMinimizer {
         mut active: Vec<SysGpu>,
         len: &Lengths,
         tab: &[wgpu::Buffer; 2],
-        mmff: bool,
+        form: Form,
         opts: &GpuMinimizeOptions,
         vector: usize,
         sink: &mut impl FnMut(&CtlGpu, &[f64; 3], &[[f32; 4]]),
@@ -568,7 +676,7 @@ impl GpuMinimizer {
             (params, bg)
         };
         let halves = [half(), half()];
-        let pipes = self.pipelines(mmff);
+        let pipes = self.pipelines(form);
         let ctl_bytes = size_of_val(&ctls[..]);
         let back = util::readback(ctx, "minimize ctl readback", ctl_bytes);
         // The last structures would leave the GPU idle; the CPU finishes them
@@ -649,20 +757,31 @@ fn upload<T: bytemuck::Pod>(ctx: &GpuContext, label: &str, data: &[T]) -> wgpu::
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Molecule;
     use crate::fast::{FastBuilder, FastOptions};
     use crate::ff::ForceFieldBuilder;
+    use crate::ff::gaff::{GaffBuilder, GaffVariant};
     use crate::ff::mmff::{DielectricModel, MmffBuilder};
     use crate::ff::uff::UffBuilder;
 
+    /// Arbitrary charges.
+    fn charges(m: &Molecule) -> Vec<f64> {
+        (0..m.num_atoms())
+            .map(|i| [0.31, -0.22, 0.08, -0.17][i % 4])
+            .collect()
+    }
+
     /// Every term of the shader against the CPU: energy and gradient at the
     /// unminimized structures of the benchmark set.
-    fn check<B: ForceFieldBuilder + 'static>(gpu: &GpuMinimizer, builder: B) {
+    fn check<B: ForceFieldBuilder + 'static>(gpu: &GpuMinimizer, builder: impl Fn(&Molecule) -> B) {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/benches/data/set/initial.sdf");
         let mols = crate::io::read_sdf(&std::fs::read_to_string(path).unwrap()).unwrap();
-        let fb = FastBuilder::new(builder, FastOptions::exact());
         let ffs: Vec<_> = mols
             .iter()
-            .filter_map(|m| Some((fb.build_fast(m, &[]).ok()?, m.flat_coords())))
+            .filter_map(|m| {
+                let fb = FastBuilder::new(builder(m), FastOptions::exact());
+                Some((fb.build_fast(m, &[]).ok()?, m.flat_coords()))
+            })
             .collect();
         assert!(ffs.len() > 100);
         let sys: Vec<_> = ffs.iter().map(|(f, p)| (f, p.as_slice())).collect();
@@ -689,14 +808,15 @@ mod tests {
             return;
         };
         let gpu = GpuMinimizer::new(&ctx);
-        check(&gpu, MmffBuilder::default());
-        check(
-            &gpu,
-            MmffBuilder {
-                dielectric_model: DielectricModel::Distance,
-                ..Default::default()
-            },
-        );
-        check(&gpu, UffBuilder::default());
+        check(&gpu, |_| MmffBuilder::default());
+        check(&gpu, |_| MmffBuilder {
+            dielectric_model: DielectricModel::Distance,
+            ..Default::default()
+        });
+        check(&gpu, |_| UffBuilder::default());
+        for v in [GaffVariant::Gaff, GaffVariant::Gaff2] {
+            check(&gpu, |_| GaffBuilder::new(v));
+            check(&gpu, |m| GaffBuilder::new(v).with_charges(charges(m)));
+        }
     }
 }

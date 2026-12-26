@@ -6,7 +6,7 @@
 mod common;
 
 use common::water::{BondedWater, WaterFf, water_box};
-use molecule_optimizer_rs::core::{Molecule, UnitCell};
+use molecule_optimizer_rs::core::{Atom, BondOrder, Molecule, UnitCell};
 use molecule_optimizer_rs::fast::approx::build_approx_nonbonded;
 use molecule_optimizer_rs::fast::backend::{NonbondedBackend, NonbondedEnergy};
 use molecule_optimizer_rs::fast::gpu::{
@@ -16,6 +16,7 @@ use molecule_optimizer_rs::fast::gpu::{
 use molecule_optimizer_rs::fast::{
     ApproxOptions, Electrostatics, FastBuilder, FastOptions, VdwModifier,
 };
+use molecule_optimizer_rs::ff::gaff::{GaffBuilder, GaffVariant};
 use molecule_optimizer_rs::ff::mmff::{
     DielectricModel, MmffBuilder, MmffMolProperties, MmffVariant,
 };
@@ -839,14 +840,19 @@ fn gpu_minimizer_matches_cpu_minima() {
     let mmff = FastBuilder::new(MmffBuilder::default(), FastOptions::exact());
     let uff = FastBuilder::new(UffBuilder::default(), FastOptions::exact());
     let mut rng = ChaCha8Rng::seed_from_u64(5);
-    for uff_run in [false, true] {
+    let gaff = |m: &Molecule| {
+        let p = MmffMolProperties::new(m, MmffVariant::Mmff94)?;
+        let b = GaffBuilder::new(GaffVariant::Gaff2).with_charges(p.partial_charges().to_vec());
+        FastBuilder::new(b, FastOptions::exact()).build_fast(m, &[])
+    };
+    for (kind, percent) in [("MMFF", 90), ("UFF", 90), ("GAFF", 85)] {
         let ffs: Vec<_> = mols
             .iter()
             .filter_map(|m| {
-                let f = if uff_run {
-                    uff.build_fast(m, &[])
-                } else {
-                    mmff.build_fast(m, &[])
+                let f = match kind {
+                    "MMFF" => mmff.build_fast(m, &[]),
+                    "UFF" => uff.build_fast(m, &[]),
+                    _ => gaff(m),
                 };
                 Some((f.ok()?, m.flat_coords()))
             })
@@ -876,7 +882,12 @@ fn gpu_minimizer_matches_cpu_minima() {
             let e = minimize(*ff, &mut q, &cpu, &mut NoObserver).energy;
             same += usize::from((r.energy - e).abs() < 0.01);
         }
-        assert!(10 * same > 9 * res.len(), "{same} of {}", res.len());
+        eprintln!("{kind}: {same} of {} in the CPU's minimum", res.len());
+        assert!(
+            100 * same > percent * res.len(),
+            "{kind}: {same} of {}",
+            res.len()
+        );
     }
 }
 
@@ -913,4 +924,22 @@ fn gpu_minimizer_limits_and_errors() {
     let uff = FastBuilder::new(UffBuilder::default(), FastOptions::exact());
     let uff = uff.build_fast(&mol, &[]).unwrap();
     assert!(gpu.minimize(&[(&ff, &p), (&uff, &p)], &opts).is_err());
+    // a molecule without angles goes with UFF and with GAFF
+    let mut cl2 = Molecule::new();
+    for x in [0.0, 2.2] {
+        cl2.add_atom(Atom::new(17), [x, 0.0, 0.0]);
+    }
+    cl2.add_bond(0, 1, BondOrder::Single);
+    let c = cl2.flat_coords();
+    let gaff = FastBuilder::new(GaffBuilder::default(), FastOptions::exact());
+    let small = gaff.build_fast(&cl2, &[]).unwrap();
+    let gaff = gaff.build_fast(&mol, &[]).unwrap();
+    for other in [&uff, &gaff] {
+        for r in gpu
+            .minimize(&[(&small, &c), (other, &p), (&small, &c)], &opts)
+            .unwrap()
+        {
+            assert!(r.converged);
+        }
+    }
 }

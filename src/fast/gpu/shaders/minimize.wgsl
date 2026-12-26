@@ -1,6 +1,6 @@
 // Whole minimizations on the GPU: one workgroup minimizes one structure
-// (see `minimize.rs`). The Rust side prepends the constants WG, NKIND, MMFF
-// and the status codes. The control state is computed by every invocation
+// (see `minimize.rs`). The Rust side prepends the constants WG, NKIND, the
+// force field (MMFF, GAFF; neither: UFF) and the status codes. The control state is computed by every invocation
 // from reduced values, which are the same for all of them.
 
 struct Params {
@@ -397,6 +397,40 @@ fn term_uff(k: u32, x: u32, t: u32, p: u32, s: u32) -> f32 {
     }
 }
 
+/// GAFF; its bonds have the form and the table of UFF's.
+fn term_gaff(k: u32, x: u32, t: u32, p: u32, s: u32) -> f32 {
+    switch k {
+        case 0u: {
+            return term_uff(0u, x, t, p, s);
+        }
+        case 1u: { // angle: k, theta0
+            let r = angle_geom(coord(x, t), coord(x, t + 1u), coord(x, t + 2u));
+            let q = angle_of(r.sin, r.cos) - par[p + 1u];
+            var f = q / max(r.sin, 1e-4);
+            if (par[p + 1u] > 3.14159 && r.cos < 0.0 && r.sin < 0.01) {
+                // theta0 = 180 degrees: the limit at the straight angle
+                f = -1.0;
+            }
+            put_angle(r, -2.0 * par[p] * f, s);
+            return par[p] * q * q;
+        }
+        default: { // torsion, improper: k, cos(phase), periodicity
+            let h = dihedral(x, t);
+            // T_n(cos) and U_(n-1)(cos)
+            var a = vec2<f32>(1.0, 0.0);
+            var b = vec2<f32>(h.cos, 1.0);
+            let m = u32(par[p + 2u]);
+            for (var i = 0u; i < m; i++) {
+                let c = 2.0 * h.cos * b - a;
+                a = b;
+                b = c;
+            }
+            put_dihedral(h, par[p] * par[p + 1u] * f32(m) * a.y, s);
+            return par[p] * (1.0 + par[p + 1u] * a.x);
+        }
+    }
+}
+
 /// Pair energy (x) and dE/dr / r (y); `q` = pair parameters.
 fn pair(r2: f32, p: u32, flag: bool) -> vec2<f32> {
     let r = sqrt(max(r2, 1e-12));
@@ -416,14 +450,19 @@ fn pair(r2: f32, p: u32, flag: bool) -> vec2<f32> {
         let dl = -select(1.0, 2.0, flag) * el * c;
         return vec2<f32>(a7 * b + el, (dv + dl) / r);
     }
-    // UFF: x_ij, D_ij, cutoff
-    if (r > q.z) {
+    // UFF: x_ij, D_ij, cutoff; GAFF: x_ij, D_ij, scaled charge product
+    if (!GAFF && r > q.z) {
         return vec2<f32>(0.0);
     }
     let x = q.x / r;
     let x2 = x * x;
     let x6 = x2 * x2 * x2;
-    return vec2<f32>(q.y * x6 * (x6 - 2.0), 12.0 * q.y * x6 * (1.0 - x6) / r / r);
+    let v = vec2<f32>(q.y * x6 * (x6 - 2.0), 12.0 * q.y * x6 * (1.0 - x6) / r / r);
+    if (GAFF) {
+        let el = q.z / r;
+        return v + vec2<f32>(el, -el / r / r);
+    }
+    return v;
 }
 
 // ---------------------------------------------------------------------------
@@ -448,6 +487,8 @@ fn evaluate(xv: u32, gv: u32) -> Red {
             var v: f32;
             if (MMFF) {
                 v = term_mmff(k, x, ti + na * t, tp + np * t, f0 + ts + na * t);
+            } else if (GAFF) {
+                v = term_gaff(k, x, ti + na * t, tp + np * t, f0 + ts + na * t);
             } else {
                 v = term_uff(k, x, ti + na * t, tp + np * t, f0 + ts + na * t);
             }

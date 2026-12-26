@@ -59,7 +59,7 @@ let ff = builder.build(&mol, &[])?;
 - Atom types follow Table 1 and Fig. 1 of the paper; the types added later (`cz`, `ns`, `n7`, `c5`, ...) follow the descriptions in the parameter files and are used when the selected file has them.
 - Partial charges are supplied by the caller (the paper uses RESP or AM1-BCC charges; `mopac::am1_bcc_charges` computes the latter). Without charges there is no electrostatic term and `assign` reports a warning.
 - Bond and angle parameters missing from the table are estimated with the empirical rules of the paper (eqs. 3-6); torsions fall back to the entry of the equivalent paired types or of the basic types. `GaffAssignment` lists every such term.
-- 1-4 interactions are scaled by 1/2 (van der Waals) and 1/1.2 (electrostatics); there is no cutoff. `FastBuilder` works in exact mode; the approximate non-bonded mode and soft-core potentials do not support GAFF yet.
+- 1-4 interactions are scaled by 1/2 (van der Waals) and 1/1.2 (electrostatics); there is no cutoff. `FastBuilder` works in exact mode; the approximate non-bonded mode and soft-core potentials do not support GAFF yet. `GpuMinimizer` does (see [GPU](#gpu-optional)).
 
 ## AM1 (MOPAC)
 
@@ -117,9 +117,9 @@ let res = calc::optimize::optimize(&mol, &builder, &OptimizeOptions::default())?
 
 ## GPU (optional)
 
-With the `gpu` feature two calculations run on the GPU through wgpu (no CUDA needed). Everything else, including AM1, GAFF, ETKDG and the default minimizers, runs on the CPU.
+With the `gpu` feature two calculations run on the GPU through wgpu (no CUDA needed). Everything else, including AM1, ETKDG and the default minimizers, runs on the CPU.
 
-- **Many small molecules**: `fast::gpu::GpuMinimizer` minimizes a batch of structures (conformers, libraries) with UFF or MMFF, all pairs included. Energies, gradients and the BFGS steps stay on the GPU.
+- **Many small molecules**: `fast::gpu::GpuMinimizer` minimizes a batch of structures (conformers, libraries) with UFF, MMFF or GAFF, all pairs included. Energies, gradients and the BFGS steps stay on the GPU.
 - **Large systems**: `FastOptions::approximate().gpu(ctx)` evaluates the nonbonded terms on the GPU while the CPU does the bonded ones.
 
 ```rust
@@ -140,7 +140,15 @@ Minimization of random starts of the benchmark molecules, RTX 5070 Ti against `F
 | 6,000 | 39 | 1240 ms | 203 ms | 6.1x | 903 ms | 219 ms | 4.1x |
 | 1,440 | 67 | 1180 ms | 375 ms | 3.1x | 899 ms | 382 ms | 2.4x |
 
-The GPU works in `f32` and takes another path than the CPU minimizers: a few percent of the structures end in another minimum, higher or lower. For RDKit's result, use the CPU. Constraints, fixed atoms and custom terms are not supported by `GpuMinimizer`.
+GAFF2 with charges:
+
+| Structures | Average atoms | CPU | GPU | |
+|---|---|---|---|---|
+| 3,160 | 16 | 100 ms | 15 ms | 6.9x |
+| 4,000 | 39 | 1027 ms | 190 ms | 5.4x |
+| 960 | 67 | 990 ms | 301 ms | 3.3x |
+
+The GPU works in `f32` and takes another path than the CPU minimizers: some structures end in another minimum, higher or lower (4 to 8 % in tests on the benchmark molecules, more for large flexible ones). For RDKit's result, use the CPU. Constraints, fixed atoms and custom terms are not supported by `GpuMinimizer`.
 
 ## Usage
 

@@ -312,14 +312,17 @@ impl FastForceField {
         &self.bonded
     }
 
-    /// `true` if the force field consists of bonded tables and exact pairs
-    /// only (no constraints, fixed atoms or custom terms).
+    /// Contribs evaluated through their own code, if apart from them the
+    /// force field consists of bonded tables and exact pairs only (no
+    /// constraints or fixed atoms).
     #[cfg(feature = "gpu")]
-    pub(crate) fn is_plain_exact(&self) -> bool {
-        !matches!(self.nb, Nb::Other(_))
-            && self.opaque.is_empty()
-            && self.constraints.is_empty()
-            && self.fixed.is_empty()
+    pub(crate) fn exact_opaque(&self) -> Option<Vec<&dyn crate::ff::Contrib>> {
+        if matches!(self.nb, Nb::Other(_)) || !self.constraints.is_empty() || !self.fixed.is_empty()
+        {
+            return None;
+        }
+        let all = self.opaque_src.as_ref().map_or(&[][..], |s| s.contribs());
+        Some(self.opaque.iter().map(|&i| all[i].as_ref()).collect())
     }
 
     /// Number of contribs evaluated through their own (opaque) code.

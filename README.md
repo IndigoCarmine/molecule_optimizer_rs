@@ -2,7 +2,22 @@
 
 Pure-Rust molecular mechanics: single-point energies, geometry optimization, conformer search (ETKDG), coordinate scans and assembly search, run as async/parallel jobs that can be observed and cancelled while they run.
 
-The force fields (UFF, MMFF94/MMFF94s), the BFGS minimizer and the distance-geometry embedder (ETKDG) are ports of the [RDKit](https://github.com/rdkit/rdkit) implementations and are tested against RDKit reference data.
+## Relationship to RDKit and OpenMOPAC
+
+Much of this crate is a Rust port of code from two open-source projects. It is an independent project, not affiliated with or endorsed by either of them.
+
+| | [RDKit](https://github.com/rdkit/rdkit) | [OpenMOPAC](https://github.com/openmopac/mopac) |
+|---|---|---|
+| **Ported from it** | UFF, MMFF94 / MMFF94s, BFGS minimizer, ETKDG, 2D depiction, ring and aromaticity perception, SMARTS matching | AM1 energy, gradient and parameters, peptide-bond correction, EF optimizer |
+| **Reference version** | 2026.09.3 (some test data: 2026.09.1) | 23.2 |
+| **Goal** | The same results as RDKit | The same AM1 energies as MOPAC; optimizations can end in a different minimum |
+| **Deliberate differences** | L-BFGS instead of BFGS above 1000 atoms (by default); 3D input keeps the handedness of every tetrahedral center; an error where RDKit reads past its MMFF parameter table | SCF convergence is this crate's own; EF has added safeguards |
+| **Not included** | Non-tetrahedral stereo; the rest of RDKit | Every other method (PM6, PM7, ...) |
+| **License of the original** | BSD 3-Clause (`LICENSE-RDKIT.txt`) | Apache 2.0 (`LICENSE-MOPAC.txt`) |
+
+- **Neither program is needed** to build, use or test the crate: nothing is linked or called, and the reference data for the tests is in the repository. They are needed only to regenerate that data (`tools/gen_*.py`) or to run the random comparisons (`tools/rdkit_fuzz`, `tools/mopac_fuzz`).
+- **From neither**: GAFF, AM1-BCC charges, MACE, L-BFGS, the fast path and the async jobs.
+- **Details**: [RDKit parity](#rdkit-parity), [AM1 (MOPAC)](#am1-mopac), [License](#license).
 
 ## Features
 

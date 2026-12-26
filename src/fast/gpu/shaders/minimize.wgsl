@@ -1,20 +1,8 @@
 // Whole minimizations on the GPU: one workgroup minimizes one structure
-// (see `minimize.rs`). The Rust side prepends the constants WG, NKIND, the
+// (see `minimize.rs`). This is the part shared by the entry points
+// `minimize_main.wgsl` and `hopping.wgsl`, which define Params and Ctl. The Rust side prepends the constants WG, NKIND, the
 // force field (MMFF, GAFF; neither: UFF) and the status codes. The control state is computed by every invocation
 // from reduced values, which are the same for all of them.
-
-struct Params {
-    nactive: u32,
-    evals: u32,
-    max_iters: u32,
-    gtol: f32,
-    max_step: f32,
-    // vector to return in `xyz`
-    result: u32,
-    // first entry of `systems` of this dispatch
-    base: u32,
-    pad: u32,
-}
 
 struct Sys {
     // template header in `idx`
@@ -26,27 +14,6 @@ struct Sys {
     x0: u32,
     // structure number (`ctl`)
     id: u32,
-}
-
-struct Ctl {
-    status: u32,
-    iter: u32,
-    // updates of the inverse Hessian since the last reset (0: identity)
-    updates: u32,
-    // rejected trials along the current direction
-    tries: u32,
-    e: f32,
-    // directional derivative at the current point
-    dg: f32,
-    step: f32,
-    gmax: f32,
-    // update of the inverse Hessian not yet applied to `hess`:
-    // ss s s' - rho (h s' + s h'), h = H y
-    ss: f32,
-    rho: f32,
-    // scale of the identity the updates started from
-    scale: f32,
-    pad: f32,
 }
 
 @group(0) @binding(0) var<uniform> P: Params;
@@ -551,182 +518,155 @@ fn restart(c: ptr<function, Ctl>) {
     (*c).step = first_step(r.top, 0u);
 }
 
-@compute @workgroup_size(WG)
-fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
-        @builtin(local_invocation_index) li: u32) {
-    let slot = wid.x + wid.y * nwg.x;
-    if (slot >= P.nactive) {
-        return;
+/// First evaluation, at the current point.
+fn begin(c: ptr<function, Ctl>) {
+    let r = evaluate(VX, VG);
+    (*c).e = r.sum.x;
+    (*c).gmax = r.top;
+    (*c).status = select(RUNNING, CONVERGED, r.top <= P.gtol);
+    // infinite or NaN energy
+    if (!(abs((*c).e) < 1e30)) {
+        (*c).status = STALLED;
     }
-    let sy = systems[P.base + slot];
-    lid = li;
-    hdr = sy.hdr;
-    v0 = sy.v0;
-    f0 = sy.f0;
-    h0 = sy.h0;
-    n = idx[hdr];
-    if (lid == 0u) {
-        w_ctl = ctl[sy.id];
-    }
-    var c = workgroupUniformLoad(&w_ctl);
-    if (c.status == NEW) {
-        for (var a = lid; a < n; a += WG) {
-            vecs[vi(VX, a)] = xyz[sy.x0 + a];
-        }
-        storageBarrier();
-        let r = evaluate(VX, VG);
-        c.e = r.sum.x;
-        c.gmax = r.top;
-        c.status = select(RUNNING, CONVERGED, r.top <= P.gtol);
-        // infinite or NaN energy
-        if (!(abs(c.e) < 1e30)) {
-            c.status = STALLED;
-        }
-        restart(&c);
-    }
-    for (var it = 0u; it < P.evals && c.status == RUNNING; it++) {
-        for (var a = lid; a < n; a += WG) {
-            vecs[vi(VXT, a)] = vecs[vi(VX, a)] + c.step * vecs[vi(VD, a)];
-        }
-        storageBarrier();
-        let r = evaluate(VXT, VGT);
-        let de = r.sum.x - c.e;
-        // Armijo; or, where the energy change drowns in the rounding error
-        // of the sum, the same condition on the slope (approximate Wolfe,
-        // Hager & Zhang)
-        let ok = de <= 1e-4 * c.step * c.dg
-            || (de <= 3e-6 * r.sum.y && r.sum.z <= -0.9998 * c.dg);
-        if (!ok) {
-            c.tries += 1u;
-            let q = -0.5 * c.dg * c.step / (de - c.dg * c.step);
-            c.step *= select(0.1, clamp(q, 0.1, 0.5), q > 0.0);
-            if (c.tries >= 12u) {
-                // drop the Hessian once, then give up
-                if (c.updates == 0u) {
-                    c.status = STALLED;
-                } else {
-                    restart(&c);
-                }
-            }
-            continue;
-        }
-        c.e = r.sum.x;
-        c.gmax = r.top;
-        c.iter += 1u;
-        if (c.gmax <= P.gtol) {
-            c.status = CONVERGED;
-        } else if (c.iter >= P.max_iters) {
-            c.status = MAX_ITERS;
-        }
+    restart(c);
+}
 
-        // T = H g at the new point. The sweep over the matrix also applies
-        // the update of the previous iteration, so that each iteration reads
-        // and writes it once. H y = T - H g_old = T + direction.
-        let old = VU + 2u * (c.updates & 1u);
-        let new_ = VU + 2u - 2u * (c.updates & 1u);
-        let first = c.updates == 0u;
-        var v = vec4<f32>(0.0);
-        var u = vec2<f32>(0.0);
-        for (var a = lid; a < n; a += WG) {
-            let d = vecs[vi(VD, a)].xyz;
-            let g = vecs[vi(VGT, a)].xyz;
-            let y = g - vecs[vi(VG, a)].xyz;
-            let ds = c.step * d;
-            var t = g;
-            var hy = y;
-            if (!first) {
-                let sa = vecs[vi(old, a)].xyz;
-                let ha = vecs[vi(old + 1u, a)].xyz;
-                let fs = c.ss * sa - c.rho * ha;
-                let fh = -c.rho * sa;
-                let r0 = h0 + 3u * a * n;
-                t = vec3<f32>(0.0);
-                for (var b = 0u; b < n; b++) {
-                    let gb = vecs[vi(VGT, b)].xyz;
-                    let sb = vecs[vi(old, b)].xyz;
-                    let hb = vecs[vi(old + 1u, b)].xyz;
-                    let k = r0 + b;
-                    var hx = vec3<f32>(0.0);
-                    var hh = vec3<f32>(0.0);
-                    var hz = vec3<f32>(0.0);
-                    if (c.updates > 1u) {
-                        hx = hess[k].xyz;
-                        hh = hess[k + n].xyz;
-                        hz = hess[k + 2u * n].xyz;
-                    } else if (a == b) {
-                        hx.x = c.scale;
-                        hh.y = c.scale;
-                        hz.z = c.scale;
-                    }
-                    hx += fs.x * sb + fh.x * hb;
-                    hh += fs.y * sb + fh.y * hb;
-                    hz += fs.z * sb + fh.z * hb;
-                    hess[k] = vec4<f32>(hx, 0.0);
-                    hess[k + n] = vec4<f32>(hh, 0.0);
-                    hess[k + 2u * n] = vec4<f32>(hz, 0.0);
-                    t += vec3<f32>(dot(hx, gb), dot(hh, gb), dot(hz, gb));
-                }
-                hy = t + d;
-            }
-            vecs[vi(VT, a)] = vec4<f32>(t, 0.0);
-            vecs[vi(new_, a)] = vec4<f32>(ds, 0.0);
-            vecs[vi(new_ + 1u, a)] = vec4<f32>(hy, 0.0);
-            v += vec4<f32>(dot(ds, y), dot(y, y), dot(y, hy), dot(ds, ds));
-            u += vec2<f32>(dot(ds, g), dot(hy, g));
-        }
-        storageBarrier();
-        let q = reduce(v, u, 0.0);
-        for (var a = lid; a < n; a += WG) {
-            vecs[vi(VX, a)] = vecs[vi(VXT, a)];
-            vecs[vi(VG, a)] = vecs[vi(VGT, a)];
-        }
-        if (c.status != RUNNING) {
-            break;
-        }
-        c.tries = 0u;
-        // BFGS update (skipped without clearly positive curvature)
-        let good = q.sum.x > 0.0 && q.sum.x * q.sum.x > 1e-8 * q.sum.y * q.sum.w;
-        if (!good && first) {
-            storageBarrier();
-            restart(&c);
-            continue;
-        }
-        // The identity is scaled before the first update. The usual scale
-        // s.y / y.y fits the stiffest bonds and leaves the soft modes far
-        // too short steps; the lower bound halves the number of iterations.
-        let scale = select(1.0, max(0.01, q.sum.x / q.sum.y), first);
-        c.scale = select(c.scale, scale, first);
-        c.rho = select(0.0, 1.0 / q.sum.x, good);
-        c.ss = c.rho * (1.0 + scale * q.sum.z * c.rho);
-        // direction -H g with the new update
-        let cs = c.ss * q.more.x - c.rho * scale * q.more.y;
-        let ch = -c.rho * q.more.x;
-        var w = 0.0;
-        var m = 0.0;
-        for (var a = lid; a < n; a += WG) {
-            let sa = vecs[vi(new_, a)].xyz;
-            let ha = scale * vecs[vi(new_ + 1u, a)].xyz;
-            let d = -(scale * vecs[vi(VT, a)].xyz + cs * sa + ch * ha);
-            vecs[vi(new_ + 1u, a)] = vec4<f32>(ha, 0.0);
-            vecs[vi(VD, a)] = vec4<f32>(d, 0.0);
-            w += dot(d, vecs[vi(VGT, a)].xyz);
-            m = max(m, length(d));
-        }
-        storageBarrier();
-        let z = reduce(vec4<f32>(w, 0.0, 0.0, 0.0), vec2<f32>(0.0), m);
-        c.updates += 1u;
-        c.dg = z.sum.x;
-        c.step = first_step(z.top, c.updates);
-        // not a descent direction (rounding): start over
-        if (!(c.dg < 0.0)) {
-            restart(&c);
-        }
+/// One evaluation along the current direction and what follows from it.
+fn step(c: ptr<function, Ctl>) {
+    for (var a = lid; a < n; a += WG) {
+        vecs[vi(VXT, a)] = vecs[vi(VX, a)] + (*c).step * vecs[vi(VD, a)];
     }
     storageBarrier();
-    for (var a = lid; a < n; a += WG) {
-        xyz[sy.x0 + a] = vecs[vi(P.result, a)];
+    let r = evaluate(VXT, VGT);
+    let de = r.sum.x - (*c).e;
+    // Armijo; or, where the energy change drowns in the rounding error
+    // of the sum, the same condition on the slope (approximate Wolfe,
+    // Hager & Zhang)
+    let ok = de <= 1e-4 * (*c).step * (*c).dg
+        || (de <= 3e-6 * r.sum.y && r.sum.z <= -0.9998 * (*c).dg);
+    if (!ok) {
+        (*c).tries += 1u;
+        let q = -0.5 * (*c).dg * (*c).step / (de - (*c).dg * (*c).step);
+        (*c).step *= select(0.1, clamp(q, 0.1, 0.5), q > 0.0);
+        if ((*c).tries >= 12u) {
+            // drop the Hessian once, then give up
+            if ((*c).updates == 0u) {
+                (*c).status = STALLED;
+            } else {
+                restart(c);
+            }
+        }
+        return;
     }
-    if (lid == 0u) {
-        ctl[sy.id] = c;
+    (*c).e = r.sum.x;
+    (*c).gmax = r.top;
+    (*c).iter += 1u;
+    if ((*c).gmax <= P.gtol) {
+        (*c).status = CONVERGED;
+    } else if ((*c).iter >= P.max_iters) {
+        (*c).status = MAX_ITERS;
+    }
+
+    // T = H g at the new point. The sweep over the matrix also applies
+    // the update of the previous iteration, so that each iteration reads
+    // and writes it once. H y = T - H g_old = T + direction.
+    let old = VU + 2u * ((*c).updates & 1u);
+    let new_ = VU + 2u - 2u * ((*c).updates & 1u);
+    let first = (*c).updates == 0u;
+    var v = vec4<f32>(0.0);
+    var u = vec2<f32>(0.0);
+    for (var a = lid; a < n; a += WG) {
+        let d = vecs[vi(VD, a)].xyz;
+        let g = vecs[vi(VGT, a)].xyz;
+        let y = g - vecs[vi(VG, a)].xyz;
+        let ds = (*c).step * d;
+        var t = g;
+        var hy = y;
+        if (!first) {
+            let sa = vecs[vi(old, a)].xyz;
+            let ha = vecs[vi(old + 1u, a)].xyz;
+            let fs = (*c).ss * sa - (*c).rho * ha;
+            let fh = -(*c).rho * sa;
+            let r0 = h0 + 3u * a * n;
+            t = vec3<f32>(0.0);
+            for (var b = 0u; b < n; b++) {
+                let gb = vecs[vi(VGT, b)].xyz;
+                let sb = vecs[vi(old, b)].xyz;
+                let hb = vecs[vi(old + 1u, b)].xyz;
+                let k = r0 + b;
+                var hx = vec3<f32>(0.0);
+                var hh = vec3<f32>(0.0);
+                var hz = vec3<f32>(0.0);
+                if ((*c).updates > 1u) {
+                    hx = hess[k].xyz;
+                    hh = hess[k + n].xyz;
+                    hz = hess[k + 2u * n].xyz;
+                } else if (a == b) {
+                    hx.x = (*c).scale;
+                    hh.y = (*c).scale;
+                    hz.z = (*c).scale;
+                }
+                hx += fs.x * sb + fh.x * hb;
+                hh += fs.y * sb + fh.y * hb;
+                hz += fs.z * sb + fh.z * hb;
+                hess[k] = vec4<f32>(hx, 0.0);
+                hess[k + n] = vec4<f32>(hh, 0.0);
+                hess[k + 2u * n] = vec4<f32>(hz, 0.0);
+                t += vec3<f32>(dot(hx, gb), dot(hh, gb), dot(hz, gb));
+            }
+            hy = t + d;
+        }
+        vecs[vi(VT, a)] = vec4<f32>(t, 0.0);
+        vecs[vi(new_, a)] = vec4<f32>(ds, 0.0);
+        vecs[vi(new_ + 1u, a)] = vec4<f32>(hy, 0.0);
+        v += vec4<f32>(dot(ds, y), dot(y, y), dot(y, hy), dot(ds, ds));
+        u += vec2<f32>(dot(ds, g), dot(hy, g));
+    }
+    storageBarrier();
+    let q = reduce(v, u, 0.0);
+    for (var a = lid; a < n; a += WG) {
+        vecs[vi(VX, a)] = vecs[vi(VXT, a)];
+        vecs[vi(VG, a)] = vecs[vi(VGT, a)];
+    }
+    if ((*c).status != RUNNING) {
+        return;
+    }
+    (*c).tries = 0u;
+    // BFGS update (skipped without clearly positive curvature)
+    let good = q.sum.x > 0.0 && q.sum.x * q.sum.x > 1e-8 * q.sum.y * q.sum.w;
+    if (!good && first) {
+        storageBarrier();
+        restart(c);
+        return;
+    }
+    // The identity is scaled before the first update. The usual scale
+    // s.y / y.y fits the stiffest bonds and leaves the soft modes far
+    // too short steps; the lower bound halves the number of iterations.
+    let scale = select(1.0, max(0.01, q.sum.x / q.sum.y), first);
+    (*c).scale = select((*c).scale, scale, first);
+    (*c).rho = select(0.0, 1.0 / q.sum.x, good);
+    (*c).ss = (*c).rho * (1.0 + scale * q.sum.z * (*c).rho);
+    // direction -H g with the new update
+    let cs = (*c).ss * q.more.x - (*c).rho * scale * q.more.y;
+    let ch = -(*c).rho * q.more.x;
+    var w = 0.0;
+    var m = 0.0;
+    for (var a = lid; a < n; a += WG) {
+        let sa = vecs[vi(new_, a)].xyz;
+        let ha = scale * vecs[vi(new_ + 1u, a)].xyz;
+        let d = -(scale * vecs[vi(VT, a)].xyz + cs * sa + ch * ha);
+        vecs[vi(new_ + 1u, a)] = vec4<f32>(ha, 0.0);
+        vecs[vi(VD, a)] = vec4<f32>(d, 0.0);
+        w += dot(d, vecs[vi(VGT, a)].xyz);
+        m = max(m, length(d));
+    }
+    storageBarrier();
+    let z = reduce(vec4<f32>(w, 0.0, 0.0, 0.0), vec2<f32>(0.0), m);
+    (*c).updates += 1u;
+    (*c).dg = z.sum.x;
+    (*c).step = first_step(z.top, (*c).updates);
+    // not a descent direction (rounding): start over
+    if (!((*c).dg < 0.0)) {
+        restart(c);
     }
 }

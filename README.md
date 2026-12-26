@@ -1,6 +1,6 @@
 # molecule_optimizer_rs
 
-Pure-Rust molecular mechanics: single-point energies, geometry optimization, conformer search (ETKDG), coordinate scans and assembly search, run as async/parallel jobs that can be observed and cancelled while they run.
+Pure-Rust molecular mechanics: single-point energies, geometry optimization, conformer search (ETKDG), coordinate scans, assembly search and basin hopping, run as async/parallel jobs that can be observed and cancelled while they run.
 
 ## Relationship to RDKit and OpenMOPAC
 
@@ -16,7 +16,7 @@ Much of this crate is a Rust port of code from two open-source projects. It is a
 | **License of the original** | BSD 3-Clause (`LICENSE-RDKIT.txt`) | Apache 2.0 (`LICENSE-MOPAC.txt`) |
 
 - **Neither program is needed** to build, use or test the crate: nothing is linked or called, and the reference data for the tests is in the repository. They are needed only to regenerate that data (`tools/gen_*.py`) or to run the random comparisons (`tools/rdkit_fuzz`, `tools/mopac_fuzz`).
-- **From neither**: GAFF, AM1-BCC charges, MACE, L-BFGS, the fast path and the async jobs.
+- **From neither**: GAFF, AM1-BCC charges, MACE, L-BFGS, basin hopping, the fast path and the async jobs.
 - **Details**: [RDKit parity](#rdkit-parity), [AM1 (MOPAC)](#am1-mopac), [License](#license).
 
 ## Features
@@ -29,6 +29,7 @@ Much of this crate is a Rust port of code from two open-source projects. It is a
 - **MACE** (optional `mace` feature): the MACE machine-learned potential evaluated with libtorch through `tch`, usable wherever a force field is accepted.
 - **Minimization**: RDKit's BFGS (line search, gradient scaling and convergence criteria), L-BFGS for large systems, MOPAC's eigenvector following (EF) for expensive energy functions.
 - **Conformers**: ETKDG (v1/v2/v3) embedding, conformer search with pruning, relaxed coordinate scans.
+- **Basin hopping**: Monte Carlo minimization for conformers and complexes, on the CPU or entirely on the GPU (see [Basin hopping](#basin-hopping)).
 - **Async jobs**: every calculation runs on a dedicated rayon pool through `tasks::Engine`; a `JobHandle` gives snapshots, progress, cancellation and a `Stream` of intermediate structures.
 - **2D depiction**: `depict::compute_2d_coords`, a port of RDKit's `Compute2DCoords` (ring systems, E/Z double bonds, collision removal, canonical orientation, fixed-atom coordinate maps, random flip sampling).
 - **I/O**: SDF / MOL, MOL2 and XYZ input (bond orders and charges are inferred for coordinate-only input), SDF / XYZ output, atom typing and charge assignment independent of the file format.
@@ -117,9 +118,10 @@ let res = calc::optimize::optimize(&mol, &builder, &OptimizeOptions::default())?
 
 ## GPU (optional)
 
-With the `gpu` feature two calculations run on the GPU through wgpu (no CUDA needed). Everything else, including AM1, ETKDG and the default minimizers, runs on the CPU.
+With the `gpu` feature three calculations run on the GPU through wgpu (no CUDA needed). Everything else, including AM1, ETKDG and the default minimizers, runs on the CPU.
 
 - **Many small molecules**: `fast::gpu::GpuMinimizer` minimizes a batch of structures (conformers, libraries) with UFF, MMFF or GAFF, all pairs included. Energies, gradients and the BFGS steps stay on the GPU.
+- **Basin hopping**: `calc::basin_hopping_gpu` runs whole Monte Carlo chains, see [below](#basin-hopping).
 - **Large systems**: `FastOptions::approximate().gpu(ctx)` evaluates the nonbonded terms on the GPU while the CPU does the bonded ones.
 
 ```rust
@@ -149,6 +151,38 @@ GAFF2 with charges:
 | 960 | 67 | 990 ms | 301 ms | 3.3x |
 
 The GPU works in `f32` and takes another path than the CPU minimizers: some structures end in another minimum, higher or lower (4 to 8 % in tests on the benchmark molecules, more for large flexible ones). For RDKit's result, use the CPU. Constraints, fixed atoms and custom terms are not supported by `GpuMinimizer`.
+
+## Basin hopping
+
+`calc::basin_hopping` searches low minima with many independent chains. Each step moves the current minimum (rotates bonds, distorts a flexible ring, or moves one molecule of a complex), minimizes, and accepts the result with the Metropolis criterion. Steps that change a stereocentre or a double bond are rejected.
+
+```rust
+use molecule_optimizer_rs::calc::{BasinHoppingOptions, basin_hopping, basin_hopping_gpu};
+
+let builder = FastBuilder::new(MmffBuilder::default(), FastOptions::exact());
+let opts = BasinHoppingOptions { num_chains: 1000, num_hops: 50, ..Default::default() };
+let r = basin_hopping_gpu(&mol, &builder, &opts, &gpu)?;   // or basin_hopping(&mol, &builder, &opts)?
+println!("{:?}", r.global_minimum().map(|m| m.energy));
+```
+
+- For complexes, set `ignore_interfrag_interactions: false` in the MMFF or UFF builder, otherwise the molecules do not see each other.
+- The CPU version takes any force field, AM1 included; the GPU version UFF, MMFF and GAFF.
+- On the GPU a chain does everything (minimization, tests, next move) without the CPU, so no chain waits for another. The minima are finished on the CPU in `f64`.
+- The temperature steers the search; the minima are not a Boltzmann ensemble.
+
+Steps per second with MMFF94, RTX 5070 Ti (1000 chains) against 24 CPU threads (240 chains):
+
+| System | Atoms | CPU | GPU | |
+|---|---|---|---|---|
+| 8 water | 24 | 14,900 | 62,900 | 4.2x |
+| 3 acetic acid | 24 | 9,600 | 51,400 | 5.4x |
+| cyclodecane | 30 | 4,800 | 41,000 | 8.5x |
+| ibuprofen | 33 | 6,000 | 40,100 | 6.7x |
+| pentadecane | 47 | 2,800 | 12,800 | 4.5x |
+| 4 benzene | 48 | 2,000 | 7,700 | 3.9x |
+| imatinib | 68 | 800 | 3,300 | 4.2x |
+
+The GPU needs a few hundred chains: with 24 chains it is slower than the CPU (ibuprofen). For molecules with few conformers, such as ibuprofen, a plain `conformer_search` finds the lowest one faster than basin hopping on the CPU, and about as fast as on the GPU. Basin hopping pays off for flexible molecules and for complexes: in 3 s it found minima of imatinib (0.1 kcal/mol), pentadecane (0.9) and ritonavir (2 to 6) below those of `conformer_search`.
 
 ## Usage
 
@@ -262,6 +296,7 @@ cargo run --release --example conformer_search -- examples/data/paracetamol.mol 
 cargo run --release --example scan
 cargo run --release --example custom_terms
 cargo run --release --example assembly_search
+cargo run --release --features gpu --example basin_hopping -- examples/data/paracetamol.mol 500 50
 ```
 
 ## Performance

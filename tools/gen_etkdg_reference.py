@@ -15,10 +15,21 @@ Stages (default: all):
     bounds      tests/data/etkdg/bounds.json (GetMoleculeBoundsMatrix)
     embed       tests/data/etkdg/embed_seed42.json (EmbedMolecule, ETKDGv3,
                 randomSeed=42, plus onlyInitialEmbedding coordinates)
+    exact       tests/data/etkdg/embed_exact.json (EmbedMolecule, ETKDGv3,
+                randomSeed=42, for the random molecules of embed_exact.sdf);
+                run it on x86-64 Linux: the last bits of the bounds, and so
+                all digits after a few hundred minimizer steps, depend on the
+                math library
     confsearch  tests/data/etkdg/confsearch.json (EmbedMultipleConfs +
                 MMFFOptimizeMoleculeConfs global minimum)
+    extra       tests/data/etkdg/bounds_extra.sdf / bounds_extra.json: bounds
+                (as in ``bounds``) of molecules that depend on the changes
+                between RDKit 2026.09.1 and 2026.09.3, and for STRAINED the
+                embedded coordinates for 20 seeds (null = failed)
 
-Requires RDKit (tested with 2026.09.1).
+molecules.sdf, stereo.json and torsion_matches.json were generated with RDKit
+2026.09.1, the other files with 2026.09.3 (the bounds matrix and the embedding
+changed in between).
 """
 import json
 import os
@@ -129,6 +140,31 @@ BOUNDS_MOLS = ["butane", "methyl_acetate", "n_methylacetamide", "e_2_butene", "z
                "cyclopropane", "cyclohexane", "l_alanine", "aspirin", "norbornane",
                "macrolactone_14", "imidazole", "trifluoroethanol", "propyne", "penicillin_core",
                "glycine_zwitterion", "bicyclo111", "caffeine"]
+
+# name, SMILES, atom order (None = as in the SMILES)
+EXTRA_MOLS = [
+    # rdkit/rdkit#9870: atom 0 takes part in the hydrogen-bond lower bounds
+    ("hbond_acceptor_atom0", "O=CCCCCO", None),
+    # rdkit/rdkit#9720: stereo atoms given in the reverse direction of a ring path
+    ("e_fluorocyclodecene", "F/C1=C\\CCCCCCCC1", None),
+    ("e_fluorocyclodecene_reversed", "F/C1=C\\CCCCCCCC1", "reversed"),
+    ("z_fluorocyclodecene", "F/C1=C/CCCCCCCC1", None),
+    ("z_fluorocyclodecene_reversed", "F/C1=C/CCCCCCCC1", "reversed"),
+    # rdkit/rdkit#9730: N-C(=O) without a carbon on the carbonyl is no amide
+    ("methylurea", "NC(=O)NC", None),
+    ("methylcarbamic_acid", "CNC(=O)O", None),
+    ("methyl_carbamate", "NC(=O)OC", None),
+    ("macrocyclic_urea", "O=C1NCCCCCCCCCN1", None),
+    ("macrocyclic_carbamate", "O=C1NCCCCCCCCCO1", None),
+    # rdkit/rdkit#9734: consistent cis / trans around one bond
+    ("benzo_macrocycle", "c12ccccc1CCCCCCCCC2", None),
+    ("macrolactam", "O=C1CCCCCCCCCCN1", None),
+    ("indene", "C1C=Cc2ccccc12", None),
+    ("methylfuran", "Cc1ccoc1", None),
+]
+
+# rdkit/rdkit#9801: chiral centers in fused small rings
+STRAINED = [("bicyclopentane_sulfone", "c1ccccc1[C@]12C[C@]1(C2)S(=O)(=O)c1ccccc1")]
 
 TORSION_TABLES = {
     "v1": "torsion_prefs_v1.txt",
@@ -246,18 +282,50 @@ def stage_torsions(mols):
     write_json("exp_torsions.json", out)
 
 
+def bounds_record(m):
+    ps = rdDistGeom.ETKDGv3()
+    raw = rdDistGeom.GetMoleculeBoundsMatrix(m, ps, doTriangleSmoothing=False)
+    smooth = rdDistGeom.GetMoleculeBoundsMatrix(m, ps, doTriangleSmoothing=True)
+    # plain (non-ETKDG) parameters: no macrocycle 1-4 config
+    plain = rdDistGeom.GetMoleculeBoundsMatrix(m, doTriangleSmoothing=False)
+    return {"raw": raw.tolist(), "smoothed": smooth.tolist(), "plain_raw": plain.tolist()}
+
+
 def stage_bounds(mols):
-    out = {}
     byname = {m.GetProp("_Name"): m for m in mols}
-    for name in BOUNDS_MOLS:
-        m = byname[name]
+    write_json("bounds.json", {name: bounds_record(byname[name]) for name in BOUNDS_MOLS})
+
+
+def stage_extra(_mols):
+    blocks = []
+    for name, smi, order in EXTRA_MOLS + [(n, s, None) for n, s in STRAINED]:
+        m = Chem.MolFromSmiles(smi)
+        if order == "reversed":
+            m = Chem.RenumberAtoms(m, list(range(m.GetNumAtoms()))[::-1])
+        m = Chem.AddHs(m)
         ps = rdDistGeom.ETKDGv3()
-        raw = rdDistGeom.GetMoleculeBoundsMatrix(m, ps, doTriangleSmoothing=False)
-        smooth = rdDistGeom.GetMoleculeBoundsMatrix(m, ps, doTriangleSmoothing=True)
-        # plain (non-ETKDG) parameters: no macrocycle 1-4 config
-        plain = rdDistGeom.GetMoleculeBoundsMatrix(m, doTriangleSmoothing=False)
-        out[name] = {"raw": raw.tolist(), "smoothed": smooth.tolist(), "plain_raw": plain.tolist()}
-    write_json("bounds.json", out)
+        ps.randomSeed = 1234
+        if rdDistGeom.EmbedMolecule(m, ps) < 0:
+            raise RuntimeError("embedding failed for " + name)
+        m.SetProp("_Name", name)
+        blocks.append((name, Chem.MolToMolBlock(m)))
+    with open(os.path.join(OUT, "bounds_extra.sdf"), "w", encoding="utf-8", newline="\n") as fh:
+        fh.write("".join(b + "$$$$\n" for _, b in blocks))
+    out = {"bounds": {}, "strained": {}}
+    for name, block in blocks:
+        m = Chem.MolFromMolBlock(block, removeHs=False)
+        if name not in dict(STRAINED):
+            out["bounds"][name] = bounds_record(m)
+            continue
+        rec = {}
+        for seed in range(1, 21):
+            ps = rdDistGeom.ETKDGv3()
+            ps.randomSeed = seed
+            ps.maxIterations = 10
+            mm = Chem.Mol(m)
+            rec[seed] = coords(mm) if rdDistGeom.EmbedMolecule(mm, ps) >= 0 else None
+        out["strained"][name] = rec
+    write_json("bounds_extra.json", out)
 
 
 def coords(m, cid=-1):
@@ -299,6 +367,17 @@ def stage_embed(mols):
     write_json("embed_seed42.json", out)
 
 
+def stage_exact(_mols):
+    out = {}
+    for m in Chem.SDMolSupplier(os.path.join(OUT, "embed_exact.sdf"), removeHs=False):
+        ps = rdDistGeom.ETKDGv3()
+        ps.randomSeed = 42
+        if rdDistGeom.EmbedMolecule(m, ps) < 0:
+            raise RuntimeError("embedding failed: " + m.GetProp("_Name"))
+        out[m.GetProp("_Name")] = coords(m)
+    write_json("embed_exact.json", out)
+
+
 def stage_confsearch(mols):
     out = {}
     byname = {m.GetProp("_Name"): m for m in mols}
@@ -330,7 +409,8 @@ def stage_confsearch(mols):
 
 def main():
     print("RDKit", rdBase.rdkitVersion)
-    stages = sys.argv[1:] or ["molecules", "stereo", "smarts", "torsions", "bounds", "embed", "confsearch"]
+    stages = sys.argv[1:] or ["molecules", "stereo", "smarts", "torsions", "bounds", "embed", "exact",
+                              "confsearch", "extra"]
     if "molecules" in stages:
         stage_molecules()
     mols = load_molecules()

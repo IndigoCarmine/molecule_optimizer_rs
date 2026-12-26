@@ -4,10 +4,10 @@
 //! canonical atom ranks ([`super::canon`]) and the neighbor order, and it
 //! decides RDKit's MMFF aromaticity for systems such as fullerenes.
 //!
-//! Ported from RDKit 2026.09.1 `Code/GraphMol/Kekulize.cpp`
+//! Ported from RDKit 2026.09.3 `Code/GraphMol/Kekulize.cpp`
 //! (`KekulizeFragment`, `kekulizeFused`, `markDbondCands`, `kekulizeWorker`,
 //! `backTrack`, `permuteDummiesAndKekulize`), `Code/GraphMol/Aromaticity.cpp`
-//! (`RingUtils::pickFusedRings`, `RingUtils::makeRingNeighborMap`) and
+//! (`RingUtils::findFusedRingSystems`) and
 //! `Code/GraphMol/Atom.cpp` (`isEarlyAtom`),
 //! Copyright (C) 2001-2026 Greg Landrum and other RDKit contributors;
 //! BSD 3-Clause license (see `LICENSE-RDKIT.txt`).
@@ -18,7 +18,7 @@
 use super::canon::rank_fragment_atoms;
 use crate::core::{BondOrder, Molecule, element};
 use crate::error::{Error, Result};
-use crate::perception::rings::RingInfo;
+use crate::perception::rings::{RingInfo, fused_ring_systems};
 use std::collections::{HashMap, VecDeque};
 
 /// `isEarlyAtom` (`Code/GraphMol/Atom.cpp`).
@@ -43,28 +43,6 @@ struct Cached {
     total_valence: Vec<i32>,
     total_num_hs: Vec<i32>,
     implicit: Vec<i32>,
-}
-
-/// `RingUtils::pickFusedRings` (preorder DFS over the ring neighbor map).
-fn pick_fused_rings(curr: usize, neigh: &[Vec<usize>], res: &mut Vec<usize>, done: &mut [bool]) {
-    done[curr] = true;
-    res.push(curr);
-    let mut stack: Vec<(usize, usize)> = vec![(curr, 0)];
-    while let Some(top) = stack.last_mut() {
-        let (ring, next) = *top;
-        if next == neigh[ring].len() {
-            stack.pop();
-            continue;
-        }
-        top.1 += 1;
-        let nb = neigh[ring][next];
-        if done[nb] {
-            continue;
-        }
-        done[nb] = true;
-        res.push(nb);
-        stack.push((nb, 0));
-    }
 }
 
 /// `markDbondCands`.
@@ -462,7 +440,7 @@ fn kekulize_canonical_with(
     let ranks: &[usize] = match ranks {
         Some(r) => r,
         None => {
-            owned = rank_fragment_atoms(mol, ri);
+            owned = rank_fragment_atoms(mol, ri, &Default::default());
             &owned
         }
     };
@@ -483,28 +461,9 @@ fn kekulize_canonical_with(
         })
         .collect();
     let brings: Vec<&Vec<usize>> = ring_ids.iter().map(|&r| &ri.bond_rings[r]).collect();
-    let nr = ring_ids.len();
-    // makeRingNeighborMap
-    let mut neigh: Vec<Vec<usize>> = vec![Vec::new(); nr];
-    for i in 0..nr {
-        for j in i + 1..nr {
-            if brings[i].iter().any(|b| brings[j].contains(b)) {
-                neigh[i].push(j);
-                neigh[j].push(i);
-            }
-        }
-    }
-    let mut fus_done = vec![false; nr];
-    let mut curr = 0;
-    while curr < nr {
-        let mut fused = Vec::new();
-        pick_fused_rings(curr, &neigh, &mut fused, &mut fus_done);
+    for fused in fused_ring_systems(&brings) {
         let frings: Vec<&Vec<usize>> = fused.iter().map(|&k| &ri.atom_rings[ring_ids[k]]).collect();
         kekulize_fused(mol, ri, &cache, &frings, ranks, 100)?;
-        match (0..nr).find(|&k| !fus_done[k]) {
-            Some(k) => curr = k,
-            None => break,
-        }
     }
 
     // markAtomsBonds

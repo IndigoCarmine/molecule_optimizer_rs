@@ -1,4 +1,4 @@
-//! ETKDG port vs RDKit 2026.09.1 reference data (`tools/gen_etkdg_reference.py`).
+//! ETKDG port vs RDKit 2026.09.3 reference data (`tools/gen_etkdg_reference.py`).
 
 use molecule_optimizer_rs::core::geometry::kabsch_rmsd;
 use molecule_optimizer_rs::distgeom::{self, EmbedParams, Embedding, StopAfter};
@@ -10,7 +10,11 @@ use std::collections::BTreeMap;
 const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/etkdg");
 
 fn molecules() -> BTreeMap<String, Molecule> {
-    let text = std::fs::read_to_string(format!("{DIR}/molecules.sdf")).unwrap();
+    read_molecules("molecules.sdf")
+}
+
+fn read_molecules(file: &str) -> BTreeMap<String, Molecule> {
+    let text = std::fs::read_to_string(format!("{DIR}/{file}")).unwrap();
     io::molfile::read_sdf(&text)
         .unwrap()
         .into_iter()
@@ -57,10 +61,22 @@ fn params(name: &str) -> EmbedParams {
 }
 
 #[test]
-#[allow(clippy::needless_range_loop)]
 fn bounds_match_rdkit() {
-    let mols = molecules();
-    let data = json("bounds.json");
+    check_bounds(&molecules(), &json("bounds.json"));
+}
+
+/// Molecules that cover the changes of the bounds matrix between RDKit
+/// 2026.09.1 and 2026.09.3 (rdkit/rdkit#9720, #9730, #9734, #9870).
+#[test]
+fn extra_bounds_match_rdkit() {
+    check_bounds(
+        &read_molecules("bounds_extra.sdf"),
+        &json("bounds_extra.json")["bounds"],
+    );
+}
+
+#[allow(clippy::needless_range_loop)]
+fn check_bounds(mols: &BTreeMap<String, Molecule>, data: &Value) {
     let mut bad = Vec::new();
     for (name, rec) in data.as_object().unwrap() {
         let mol = &mols[name];
@@ -241,4 +257,28 @@ fn seed_parity_report() {
     // the initial (metric-matrix) coordinates must match everywhere
     let (ok, n) = counts["initial"];
     assert_eq!(ok, n, "initial coordinates differ from RDKit");
+}
+
+/// Embeddings of random molecules equal RDKit's to the last digits, not only
+/// to a loose tolerance: the minimizations amplify a different summation
+/// order (e.g. in the BFGS update) to 0.1 Å or more for these molecules.
+/// Only where the reference was generated (x86-64 Linux): other math
+/// libraries already round the bounds differently.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+fn embeddings_equal_rdkit() {
+    let text = std::fs::read_to_string(format!("{DIR}/embed_exact.sdf")).unwrap();
+    let data = json("embed_exact.json");
+    let mols = io::molfile::read_sdf(&text).unwrap();
+    assert_eq!(mols.len(), data.as_object().unwrap().len());
+    for mol in &mols {
+        let expected = coords(&data[&mol.name]).unwrap();
+        let ours = Embedding::new(mol, &params("etkdgv3"))
+            .unwrap()
+            .embed_with_seed(42, StopAfter::default(), &mut NoObserver)
+            .unwrap()
+            .expect("embeds");
+        let dev = max_dev(&ours, &expected);
+        assert!(dev < 1e-10, "{}: max dev {dev:.2e}", mol.name);
+    }
 }

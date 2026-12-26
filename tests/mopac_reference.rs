@@ -155,13 +155,16 @@ fn optimizations() {
     assert!(bad.is_empty(), "{bad:?}");
 }
 
-/// Distorted structures from `tools/mopac_fuzz` (`--seed 1`) for which DIIS
-/// from the start ends in an excited state, 40 to 100 kcal/mol too high, or
-/// does not converge. `HEAT` is OpenMOPAC's, with the peptide correction.
+/// Distorted structures from `tools/mopac_fuzz`: five (`--seed 1`) for which
+/// DIIS from the start ends in an excited state, 40 to 100 kcal/mol too high,
+/// or does not converge, one (`--seed 501`) for which the SCF converges to a
+/// saddle point, 23 kcal/mol too high, and one (`--seed 7001`) for which only
+/// second-order steps converge, as for the last structure, toluene stretched
+/// by a factor of 1.5. `HEAT` is OpenMOPAC's, with the peptide correction.
 #[test]
 fn scf_finds_the_ground_state() {
     let mols = read_sdf_lenient(include_str!("data/mopac/scf.sdf"));
-    assert_eq!(mols.len(), 5);
+    assert_eq!(mols.len(), 8);
     let am1 = Am1Builder {
         peptide_correction: true,
         ..Default::default()
@@ -177,4 +180,31 @@ fn scf_finds_the_ground_state() {
             r.heat_of_formation
         );
     }
+}
+
+/// Planar ammonia is a saddle point without a gradient out of the plane.
+#[test]
+fn leave_saddles_makes_planar_ammonia_pyramidal() {
+    let mut mol = Molecule::new();
+    mol.add_atom(Atom::new(7), [0.0; 3]);
+    let (x, y) = (-0.5, 0.75f64.sqrt());
+    for p in [[1.0, 0.0, 0.0], [x, y, 0.0], [x, -y, 0.0]] {
+        mol.add_atom(Atom::new(1), p);
+    }
+    let optimize = |leave_saddles| {
+        let opts = OptimizeOptions {
+            minimize: MinimizeOptions {
+                leave_saddles,
+                ..MinimizeOptions::mopac()
+            },
+            ..Default::default()
+        };
+        let r = calc::optimize::optimize(&mol, &Am1Builder::default(), &opts).unwrap();
+        assert_eq!(r.status, MinimizeStatus::Converged);
+        r.energy
+    };
+    let (planar, minimum) = (optimize(false), optimize(true));
+    // OpenMOPAC from a pyramidal start
+    assert!((minimum - -7.29367).abs() < 1e-3, "{minimum}");
+    assert!(planar > minimum + 1.0, "{planar} {minimum}");
 }

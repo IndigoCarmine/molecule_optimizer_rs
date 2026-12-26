@@ -80,11 +80,10 @@ fn peptide_term_gradient() {
         (1, [2.0, -0.1, -0.2]),
         (1, [-0.9, -0.5, -0.3]),
     ]);
-    let t = peptide::terms(&m).unwrap();
-    assert_eq!(t.num_terms(), 2);
+    let t = peptide::correction(&m).unwrap();
     let pos = m.flat_coords();
     let mut g = vec![0.0; pos.len()];
-    t.grad(&pos, &mut g);
+    assert!(t.energy_grad(&pos, &mut g) > 0.1);
     for i in 0..pos.len() {
         let e = |s: f64| {
             let mut p = pos.clone();
@@ -92,6 +91,34 @@ fn peptide_term_gradient() {
             t.energy(&p)
         };
         assert!(((e(1e-5) - e(-1e-5)) / 2e-5 - g[i]).abs() < 1e-6);
+    }
+}
+
+/// The amide group is recognized at the current coordinates, not only in the
+/// structure the force field was built from (HC(=O)NHF, N-H of 1.4 Å there).
+#[test]
+fn peptide_group_found_after_build() {
+    let atoms = |r: f64| {
+        molecule(&[
+            (8, [0.0, 1.22, 0.0]),
+            (6, [0.0, 0.0, 0.0]),
+            (7, [1.2, -0.66, 0.0]),
+            (1, [1.2, -0.66 - r * 0.8, r * 0.6]),
+            (9, [2.3, 0.1, -0.3]),
+            (1, [-0.95, -0.55, 0.0]),
+        ])
+    };
+    let am1 = Am1Builder {
+        peptide_correction: true,
+        ..Default::default()
+    };
+    let (start, end) = (atoms(1.4), atoms(1.0));
+    let sp = |m: &Molecule, b: &Am1Builder| single_point(m, b).unwrap().heat_of_formation;
+    let correction = |m: &Molecule| sp(m, &am1) - sp(m, &Am1Builder::default());
+    assert!(correction(&end) > 0.1);
+    for (built, at) in [(&start, &end), (&end, &start)] {
+        let e = am1.build(built, &[]).unwrap().energy(&at.flat_coords());
+        assert!((e - sp(at, &am1)).abs() < 1e-6, "{e} {}", sp(at, &am1));
     }
 }
 

@@ -1,5 +1,5 @@
 //! 2D depiction coordinates: a port of RDKit's `RDDepict::compute2DCoords`
-//! (RDKit 2026.09.1, `Code/GraphMol/Depictor`), the RDKit-native depictor
+//! (RDKit 2026.09.3, `Code/GraphMol/Depictor`), the RDKit-native depictor
 //! that `rdDepictor.Compute2DCoords` runs when CoordGen is not preferred.
 //!
 //! ```text
@@ -28,7 +28,7 @@ mod utils;
 
 use crate::core::{BondOrder, BondStereo, Molecule};
 use crate::error::{Error, Result};
-use crate::perception::{has_3d_coords, legacy_stereo, rings::RingInfo};
+use crate::perception::{has_3d_coords, legacy_stereo, rings::RingInfo, rings::fused_ring_systems};
 use efrag::{EmbeddedFrag, FragList};
 use geom::Point2D;
 use std::collections::BTreeMap;
@@ -193,21 +193,11 @@ fn compute_initial_coords(ctx: &Ctx, coord_map: &BTreeMap<usize, Point2D>) -> Ve
 
     // fused ring systems
     let arings = &ctx.ri.atom_rings;
-    if !arings.is_empty() {
-        let map = utils::ring_neighbor_map(arings);
-        let mut done = vec![false; arings.len()];
-        let mut curr = 0;
-        loop {
-            let fused = utils::pick_fused_rings(curr, &map, &mut done);
-            let frings: Vec<Vec<usize>> = fused.iter().map(|&r| arings[r].clone()).collect();
-            let mut f = EmbeddedFrag::fused_rings(ctx, &frings);
-            f.setup_new_neighs(ctx);
-            efrags.push(Some(f));
-            match done.iter().position(|&d| !d) {
-                Some(r) => curr = r,
-                None => break,
-            }
-        }
+    for fused in fused_ring_systems(arings) {
+        let frings: Vec<Vec<usize>> = fused.iter().map(|&r| arings[r].clone()).collect();
+        let mut f = EmbeddedFrag::fused_rings(ctx, &frings);
+        f.setup_new_neighs(ctx);
+        efrags.push(Some(f));
     }
 
     // stereo double bonds outside rings

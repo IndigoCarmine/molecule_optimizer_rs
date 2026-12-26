@@ -819,13 +819,17 @@ impl Contrib for TorsionAngleContribs {
             let c5 = cos_phi * c4;
             let v = &c.v;
             let s = |k: usize| c.s[k] as f64;
-            // NB: RDKit uses forceConstants[4]/signs[4] for the 6-fold term.
+            // 6-fold term as in RDKit 2026.09.3 (rdkit/rdkit#9699):
+            // sin(6x) = sin(x)·(32 cos⁵(x) − 32 cos³(x) + 6 cos(x))
             let de_dphi = -v[0] * s(0) * sin_phi
                 - 2.0 * v[1] * s(1) * (2.0 * cos_phi * sin_phi)
                 - 3.0 * v[2] * s(2) * (4.0 * c2 * sin_phi - sin_phi)
                 - 4.0 * v[3] * s(3) * (8.0 * c3 * sin_phi - 4.0 * cos_phi * sin_phi)
                 - 5.0 * v[4] * s(4) * (16.0 * c4 * sin_phi - 12.0 * c2 * sin_phi + sin_phi)
-                - 6.0 * v[4] * s(4) * (32.0 * c5 * sin_phi - 32.0 * c3 * sin_phi + 6.0 * sin_phi);
+                - 6.0
+                    * v[5]
+                    * s(5)
+                    * (32.0 * c5 * sin_phi - 32.0 * c3 * sin_phi + 6.0 * cos_phi * sin_phi);
             let sin_term = -de_dphi
                 * (if is_double_zero(sin_phi) {
                     1.0 / cos_phi
@@ -949,14 +953,19 @@ mod tests {
 
     #[test]
     fn torsion_gradient() {
-        let pos = coords(4, 3, 17);
-        let mut c = TorsionAngleContribs::new(3);
-        // RDKit adds a bogus 6-fold term with V[4] to the gradient, so V[4] = V[5] = 0 here
-        c.add(
-            [0, 1, 2, 3],
-            [1.0, 5.0, 2.5, 0.7, 0.0, 0.0],
-            [1, -1, 1, -1, 1, 1],
-        );
-        assert!(grad_err(Box::new(c), 4, 3, &pos, 1.0) < 1e-4);
+        // each of the six terms alone, then all with mixed signs
+        let mut params: Vec<([f64; 6], [i32; 6])> = (0..6)
+            .map(|k| (std::array::from_fn(|l| f64::from(k == l)), [1; 6]))
+            .collect();
+        params.push(([2.0, 0.5, 1.0, 0.7, 0.3, 0.8], [1, -1, 1, -1, -1, 1]));
+        for seed in [17, 18, 19] {
+            let pos = coords(4, 3, seed);
+            for &(v, s) in &params {
+                let mut c = TorsionAngleContribs::new(3);
+                c.add([0, 1, 2, 3], v, s);
+                let e = grad_err(Box::new(c), 4, 3, &pos, 1.0);
+                assert!(e < 1e-4, "seed {seed}, V {v:?}: {e}");
+            }
+        }
     }
 }

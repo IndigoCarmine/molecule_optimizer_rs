@@ -193,6 +193,7 @@ def job(mol, job_id, mode, args):
     m = rf.job_record(mol, job_id, "AM1", mode, args.max_iters)
     m.SetProp("FORCE_TOL", repr(args.gnorm))
     m.SetProp("PEPTIDE", str(int(not args.nomm)))
+    m.SetProp("LEAVE_SADDLES", str(int(args.leave_saddles)))
     return m
 
 
@@ -282,6 +283,8 @@ def main():
     ap.add_argument("--max-heavy", type=int, default=20, help="max heavy atoms per molecule")
     ap.add_argument("--max-iters", type=int, default=2000, help="optimizer cycle limit (both sides)")
     ap.add_argument("--gnorm", type=float, default=0.05, help="gradient norm criterion (both sides), kcal/mol/Å")
+    ap.add_argument("--leave-saddles", action="store_true",
+                    help="our side continues from saddle points (MinimizeOptions::leave_saddles)")
     ap.add_argument("--nomm", action="store_true", help="without MOPAC's peptide correction (both sides)")
     ap.add_argument("--e-tol", type=float, default=1e-3, help="single-point heats of formation, kcal/mol")
     ap.add_argument("--q-tol", type=float, default=1e-3, help="atomic charges, e")

@@ -2,7 +2,22 @@
 
 Pure-Rust molecular mechanics: single-point energies, geometry optimization, conformer search (ETKDG), coordinate scans and assembly search, run as async/parallel jobs that can be observed and cancelled while they run.
 
-The force fields (UFF, MMFF94/MMFF94s), the BFGS minimizer and the distance-geometry embedder (ETKDG) are ports of the [RDKit](https://github.com/rdkit/rdkit) implementations and are tested against RDKit reference data.
+## Relationship to RDKit and OpenMOPAC
+
+Much of this crate is a Rust port of code from two open-source projects. It is an independent project, not affiliated with or endorsed by either of them.
+
+| | [RDKit](https://github.com/rdkit/rdkit) | [OpenMOPAC](https://github.com/openmopac/mopac) |
+|---|---|---|
+| **Ported from it** | UFF, MMFF94 / MMFF94s, BFGS minimizer, ETKDG, 2D depiction, ring and aromaticity perception, SMARTS matching | AM1 energy, gradient and parameters, peptide-bond correction, EF optimizer |
+| **Reference version** | 2026.09.3 (some test data: 2026.09.1) | 23.2 |
+| **Goal** | The same results as RDKit | The same AM1 energies as MOPAC; optimizations can end in a different minimum |
+| **Deliberate differences** | L-BFGS instead of BFGS above 1000 atoms (by default); 3D input keeps the handedness of every tetrahedral center; an error where RDKit reads past its MMFF parameter table | SCF convergence is this crate's own; EF has added safeguards |
+| **Not included** | Non-tetrahedral stereo; the rest of RDKit | Every other method (PM6, PM7, ...) |
+| **License of the original** | BSD 3-Clause (`LICENSE-RDKIT.txt`) | Apache 2.0 (`LICENSE-MOPAC.txt`) |
+
+- **Neither program is needed** to build, use or test the crate: nothing is linked or called, and the reference data for the tests is in the repository. They are needed only to regenerate that data (`tools/gen_*.py`) or to run the random comparisons (`tools/rdkit_fuzz`, `tools/mopac_fuzz`).
+- **From neither**: GAFF, AM1-BCC charges, MACE, L-BFGS, the fast path and the async jobs.
+- **Details**: [RDKit parity](#rdkit-parity), [AM1 (MOPAC)](#am1-mopac), [License](#license).
 
 ## Features
 
@@ -23,9 +38,9 @@ The test suite compares against data generated with RDKit (`tools/gen_*.py`): at
 
 Random molecules: `tools/rdkit_fuzz` generates random SMILES, embeds them with RDKit (ETKDGv3) and minimizes each with RDKit and with this crate (`examples/rdkit_compare.rs`) in a loop, recording every molecule whose energies or convergence differ (`cd tools/rdkit_fuzz && uv run fuzz.py`, see the script's docstring for options and output files).
 
-2D depictions are compared coordinate by coordinate (1e-6 Å). Where a layout step has a geometric tie, such as equal gaps around an atom, the choice comes down to the last bit of the platform math library's `sin`/`cos`/`acos`/`atan2`, as it does in RDKit itself, so a small fraction of molecules get a different but equally valid layout (with the current reference, RDKit 2026.09.3 generated on Linux: 12 of 1462 test depictions on Linux).
+2D depictions are compared coordinate by coordinate (1e-6 Å). Where a layout step has a geometric tie, such as equal gaps around an atom, the choice comes down to the last bit of the platform math library's `sin`/`cos`/`acos`/`atan2`, as it does in RDKit itself, so a small fraction of molecules get a different but equally valid layout on another platform; on x86-64 Linux all 1462 test depictions match the reference (RDKit 2026.09.3 on Linux).
 
-Ring order follows RDKit 2026.09.3, which sorts the rings by size and then by atom indices (rdkit/rdkit#9839); MMFF aromaticity and 2D depiction depend on that order. The ring and depiction references were regenerated with RDKit 2026.09.3; the other references were generated with 2026.09.1.
+Ring order follows RDKit 2026.09.3, which sorts the rings by size and then by atom indices (rdkit/rdkit#9839); MMFF aromaticity and 2D depiction depend on that order. The rings of a fused system are taken in that order too (`findFusedRingSystems`), which decides the layout of bridged systems and the canonical Kekulé structure. The distance bounds and the embedding checks also follow 2026.09.3, which changed the 1-4 distances (rdkit/rdkit#9720, #9730, #9734), the hydrogen-bond lower bounds of atom 0 (#9870), the center-in-volume test (#9801) and the gradient of the 6-fold ETKDG torsion term (#9699). On x86-64 Linux, ETKDGv3 embeddings of random molecules equal RDKit's bit for bit (except with non-tetrahedral stereo centers, which are not ported). The ring, depiction, bounds, embedding and conformer-search references were generated with RDKit 2026.09.3; the other references with 2026.09.1.
 
 ## GAFF
 
@@ -61,6 +76,7 @@ let r = single_point(&mol, &am1)?;    // r.heat_of_formation, r.charges, r.dipol
 - Elements: H, C, N, O, F, Si, P, S, Cl, Br, I; closed shells only; all hydrogens must be explicit atoms.
 - `r.charges` are MOPAC's "net atomic charges", not AM1-BCC charges. Do not pass them to `GaffBuilder`; use `am1_bcc_charges` (below).
 - Use `MinimizeOptions::mopac()` for optimizations. The default options (RDKit's BFGS) take a first step proportional to the gradient, which can pull small molecules such as I2 apart.
+- An optimization can end at a saddle point, as with other gradient-following optimizers. `leave_saddles: true` in the `MinimizeOptions` checks the result with a numerical Hessian and continues downhill if needed: of 300 random molecules (up to 14 heavy atoms), 10 ended lower, by up to 2.9 kcal/mol, and none higher; the optimizations took about 55 % longer. It works with every `Algorithm` and is off by default.
 - MOPAC adds a small torsion term to peptide bonds unless `NOMM` is given; here it is off unless `peptide_correction` is set.
 - Checked against OpenMOPAC 23.2: `tests/mopac_reference.rs`. On the benchmark set (109 molecules, up to 76 atoms) the charges agree within 4e-4 e.
 - Random molecules: `tools/mopac_fuzz` (the MOPAC counterpart of `tools/rdkit_fuzz`) compares single points and EF optimizations with an OpenMOPAC executable (`cd tools/mopac_fuzz && uv run fuzz.py --mopac <path>`).
@@ -223,7 +239,7 @@ cargo run --release --example assembly_search
 
 Other benchmarks: `cargo bench --bench fast` (energy + gradient of up to ~2000-residue peptides, batch optimization of 1000 structures), `cargo bench --bench approx`, `cargo bench --bench gpu --features gpu`.
 
-On x86-64, SIMD kernels select AVX at runtime; `RUSTFLAGS="-C target-cpu=native"` can help further. Results of the minimizer can differ at rounding level between CPUs with and without FMA.
+On x86-64, SIMD kernels select AVX at runtime; `RUSTFLAGS="-C target-cpu=native"` can help further. The BFGS minimizer sums in RDKit's order and without fused multiply-add, so its results do not depend on whether the CPU has AVX or FMA.
 
 ## Testing
 
@@ -235,4 +251,4 @@ The MACE tests need the `mace` feature, libtorch and an exported model (they are
 
 ## License
 
-BSD 3-Clause (see `LICENSE`). Large parts are ports of RDKit, also BSD 3-Clause; see `LICENSE-RDKIT.txt`. The AM1 parameters (`src/data/mopac/`), parts of `src/mopac/` and `src/optim/ef.rs` are derived from OpenMOPAC, Copyright 2021 Virginia Polytechnic Institute and State University, Apache License 2.0; see `LICENSE-MOPAC.txt`. The bond charge corrections (`src/data/mopac/bcc.tsv`) and the typing rules in `src/mopac/bcc.rs` come from openff-recharge, Copyright (c) 2020 Simon Boothroyd, MIT; see `LICENSE-OPENFF-RECHARGE.txt`. The optional `mace` feature depends on `tch` / `torch-sys` (MIT OR Apache-2.0; the patched copy in `third_party/torch-sys` keeps those licenses) and on libtorch, which is not distributed with this crate. MACE model weights are not part of this crate.
+BSD 3-Clause (see `LICENSE`). Large parts are ports of RDKit, also BSD 3-Clause; see `LICENSE-RDKIT.txt`. The AM1 parameters (`src/data/mopac/am1.tsv`), parts of `src/mopac/` and `src/optim/ef.rs` are derived from OpenMOPAC, Copyright 2021 Virginia Polytechnic Institute and State University, Apache License 2.0; see `LICENSE-MOPAC.txt`. The bond charge corrections (`src/data/mopac/bcc.tsv`) and the typing rules in `src/mopac/bcc.rs` come from openff-recharge, Copyright (c) 2020 Simon Boothroyd, MIT; see `LICENSE-OPENFF-RECHARGE.txt`. The optional `mace` feature depends on `tch` / `torch-sys` (MIT OR Apache-2.0; the patched copy in `third_party/torch-sys` keeps those licenses) and on libtorch, which is not distributed with this crate. MACE model weights are not part of this crate.

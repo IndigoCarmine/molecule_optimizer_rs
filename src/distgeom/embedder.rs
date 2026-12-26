@@ -290,14 +290,22 @@ fn volume_test(cs: &ChiralSet, pos: &[f64], dim: usize) -> bool {
     v[1].cross(&v[2]).dot(&v[3]).abs() >= lim
 }
 
+/// RDKit `_sameSide` (2026.09.3, rdkit/rdkit#9801): works on unit vectors and
+/// accepts a center close to the plane, which strained centers need.
 fn same_side(v1: P3, v2: P3, v3: P3, v4: P3, p0: P3, tol: f64) -> bool {
-    let normal = (v2 - v1).cross(&(v3 - v1));
-    let d1 = normal.dot(&(v4 - v1));
-    let d2 = normal.dot(&(p0 - v1));
-    if d1.abs() < tol || d2.abs() < tol {
+    let mut normal = (v2 - v1).cross(&(v3 - v1));
+    normal.normalize();
+    let mut v41 = v4 - v1;
+    v41.normalize();
+    let mut p01 = p0 - v1;
+    p01.normalize();
+    let d1 = normal.dot(&v41);
+    // there has to be a volume to be inside of
+    if d1.abs() < tol {
         return false;
     }
-    !((d1 < 0.0) ^ (d2 < 0.0))
+    let d2 = normal.dot(&p01);
+    d2.abs() < tol / 2.0 || d1 * d2 > 0.0
 }
 
 fn center_in_volume(cs: &ChiralSet, pos: &[f64], dim: usize, tol: f64) -> bool {
@@ -621,5 +629,38 @@ pub fn conformer_seed(random_seed: i32, ci: usize, sequential: bool) -> i32 {
         let mask = 0x7fff_ffffu64;
         let folded = (big_num & mask) ^ (big_num >> 31);
         (folded & mask) as i32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::molfile::read_sdf;
+
+    /// Conformers of a strained chiral center that RDKit 2026.09.3 accepts
+    /// have to pass the checks here (rdkit/rdkit#9801, center in volume).
+    #[test]
+    fn strained_centers_pass_the_final_checks() {
+        const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/etkdg");
+        let read = |f: &str| std::fs::read_to_string(format!("{DIR}/{f}")).unwrap();
+        let mols = read_sdf(&read("bounds_extra.sdf")).unwrap();
+        let data: serde_json::Value = serde_json::from_str(&read("bounds_extra.json")).unwrap();
+        let mut n = 0;
+        for (name, seeds) in data["strained"].as_object().unwrap() {
+            let mol = mols.iter().find(|m| m.name == *name).unwrap();
+            let e = crate::distgeom::Embedding::new(mol, &EmbedParams::etkdg_v3()).unwrap();
+            let f = &e.fragments[0];
+            assert!(!f.chiral_centers.is_empty());
+            for (seed, c) in seeds.as_object().unwrap() {
+                let Some(c) = c.as_array() else { continue };
+                let pos: Vec<f64> = c
+                    .iter()
+                    .flat_map(|p| (0..3).map(|k| p[k].as_f64().unwrap()))
+                    .collect();
+                assert!(final_chiral_checks(f, &pos, 3), "{name}, seed {seed}");
+                n += 1;
+            }
+        }
+        assert!(n > 10);
     }
 }

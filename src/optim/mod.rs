@@ -13,6 +13,7 @@
 pub mod bfgs;
 pub mod ef;
 pub mod fire;
+mod saddle;
 
 use crate::ff::ForceField;
 use std::ops::ControlFlow;
@@ -77,6 +78,18 @@ pub struct MinimizeOptions {
     pub algorithm: Algorithm,
     /// Apply RDKit's gradient scaling (×0.1, capped). Default `true`.
     pub rdkit_grad_scaling: bool,
+    /// After convergence, check whether the structure is a saddle point, and
+    /// if so go down from there and minimize again. Default `false`; RDKit and
+    /// MOPAC have no such step.
+    ///
+    /// The check computes the Hessian numerically: six gradients per atom and
+    /// a diagonalization, for every stationary point met. It is meant for
+    /// structures that are used as energy minima (frequencies, energy
+    /// differences), not for large systems. `max_iters` holds for the whole
+    /// run. During the check the [`Observer`] is called once per atom with
+    /// the unchanged structure, so that it can stop it. Ignored in endless
+    /// mode.
+    pub leave_saddles: bool,
 }
 
 impl Default for MinimizeOptions {
@@ -87,6 +100,7 @@ impl Default for MinimizeOptions {
             energy_tol: 1e-6,
             algorithm: Algorithm::Auto,
             rdkit_grad_scaling: true,
+            leave_saddles: false,
         }
     }
 }
@@ -188,9 +202,29 @@ pub fn minimize_with(
     observer: &mut dyn Observer,
 ) -> MinimizeResult {
     let dim = pos.len();
+    let mut res = run(ff, pos, opts, endless, observer);
+    if opts.leave_saddles && !endless {
+        res = saddle::leave(ff, pos, opts, res, observer, |pos, opts, observer| {
+            run(ff, pos, opts, false, observer)
+        });
+    }
+    let mut g = vec![0.0; dim];
+    res.energy = ff.energy_grad(pos, &mut g);
+    res.grad_rms = (g.iter().map(|x| x * x).sum::<f64>() / dim.max(1) as f64).sqrt();
+    res
+}
+
+/// One minimization with the algorithm of `opts`.
+fn run(
+    ff: &dyn ForceField,
+    pos: &mut [f64],
+    opts: &MinimizeOptions,
+    endless: bool,
+    observer: &mut dyn Observer,
+) -> MinimizeResult {
     let alg = match opts.algorithm {
         Algorithm::Auto => {
-            if dim > AUTO_LBFGS_DIM {
+            if pos.len() > AUTO_LBFGS_DIM {
                 Algorithm::Lbfgs(10)
             } else {
                 Algorithm::Bfgs
@@ -198,7 +232,7 @@ pub fn minimize_with(
         }
         a => a,
     };
-    let mut res = match alg {
+    match alg {
         Algorithm::Lbfgs(m) => {
             bfgs::minimize_lbfgs_impl(ff, pos, opts, m.max(1), endless, observer)
         }
@@ -212,9 +246,5 @@ pub fn minimize_with(
         }
         Algorithm::Ef => ef::minimize_ef_impl(ff, pos, opts, endless, observer),
         _ => bfgs::minimize_bfgs_impl(ff, pos, opts, endless, observer),
-    };
-    let mut g = vec![0.0; dim];
-    res.energy = ff.energy_grad(pos, &mut g);
-    res.grad_rms = (g.iter().map(|x| x * x).sum::<f64>() / dim.max(1) as f64).sqrt();
-    res
+    }
 }

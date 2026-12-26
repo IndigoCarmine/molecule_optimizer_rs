@@ -36,7 +36,7 @@ fn conformers_satisfy_bounds_and_keep_stereo() {
     for mol in molecules() {
         let e = Embedding::new(&mol, &seeded(7)).unwrap();
         let Some(c) = e.embed_conformer(0, &mut NoObserver).unwrap() else {
-            // RDKit 2026.09.1 cannot embed bicyclo[1.1.1]pentane with ETKDGv3 either
+            // RDKit 2026.09.3 cannot embed bicyclo[1.1.1]pentane with ETKDGv3 either
             assert_eq!(mol.name, "bicyclo111", "{} failed", mol.name);
             continue;
         };

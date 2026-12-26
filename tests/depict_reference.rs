@@ -10,11 +10,17 @@ use std::collections::BTreeMap;
 /// Rounding-level agreement (Å).
 const TOL: f64 = 1e-6;
 
-/// Smallest fraction of depictions that must agree with RDKit where exact
-/// agreement cannot be required (see [`check`]). With the reference of
-/// RDKit 2026.09.3 generated on Linux, 98.5 % (explicit-hydrogen set) to
-/// 100 % (no-hydrogen set) match on Linux.
-const MIN_MATCH_FRACTION: f64 = 0.85;
+/// Smallest fraction of depictions that must agree with RDKit (see
+/// [`check`]): all of them on the platform of the reference.
+const MIN_MATCH_FRACTION: f64 = if cfg!(all(
+    target_os = "linux",
+    target_env = "gnu",
+    target_arch = "x86_64"
+)) {
+    1.0
+} else {
+    0.85
+};
 
 fn variant_params(name: &str, exp: &Value) -> Compute2DCoordsParams {
     let mut p = Compute2DCoordsParams::default();

@@ -4,18 +4,20 @@
 //! stereo, no chiral presence).  Used by the canonical Kekulize port
 //! ([`super::rdkit_kekulize`]).
 //!
-//! Ported from RDKit 2026.09.1 `Code/GraphMol/new_canon.h`,
+//! Ported from RDKit 2026.09.3 `Code/GraphMol/new_canon.h`,
 //! `Code/GraphMol/new_canon.cpp` and `Code/RDGeneral/hanoiSort.h`,
 //! Copyright (C) 2014-2026 Greg Landrum, NextMove Software and other RDKit
 //! contributors; BSD 3-Clause license (see `LICENSE-RDKIT.txt`).
 //!
-//! Not modelled (treated as absent): stereo groups, atom-map numbers,
-//! `_ringStereoAtoms` ring-stereo marks and atropisomer bond stereo.
+//! Not modelled (treated as absent): stereo groups, atom-map numbers and
+//! atropisomer bond stereo.  `STEREOANY` bonds and `_ringStereoAtoms` marks
+//! come from [`StereoMarks`].
 //! Double-bond stereo is taken from [`Bond::stereo`]: `Cis`/`Trans` relative
 //! to the CIP-ranked stereo atoms map to RDKit's `STEREOZ`/`STEREOE` (what
 //! RDKit's legacy stereo perception assigns).
 
 use crate::core::{Bond, BondOrder, BondStereo, ChiralTag, Molecule};
+use crate::perception::legacy_stereo::StereoMarks;
 use crate::perception::rings::RingInfo;
 
 /// RDKit `Bond::BondType` enum values.
@@ -33,10 +35,11 @@ fn rd_bond_type(b: &Bond) -> u32 {
     }
 }
 
-/// RDKit `Bond::BondStereo` enum values (STEREONONE = 0, STEREOZ = 2,
-/// STEREOE = 3).
-fn rd_bond_stereo(b: &Bond) -> u32 {
+/// RDKit `Bond::BondStereo` enum values (STEREONONE = 0, STEREOANY = 1,
+/// STEREOZ = 2, STEREOE = 3).
+fn rd_bond_stereo(b: &Bond, any: bool) -> u32 {
     match b.stereo {
+        BondStereo::None if any => 1,
         BondStereo::None => 0,
         BondStereo::Cis => 2,
         BondStereo::Trans => 3,
@@ -80,6 +83,7 @@ struct CanonAtom {
     index: i32,
     degree: usize,
     total_num_hs: u32,
+    is_ring_stereo_atom: bool,
     nbr_ids: Vec<usize>,
     neighbor_num: Vec<i32>,
     revisited_neighbors: Vec<i32>,
@@ -229,8 +233,19 @@ impl Ranker<'_> {
                 return c;
             }
         }
-        // ring stereo neighbor code: no ring stereo atoms -> always 0
-        0
+        cmp(self.ring_nbr_code(i), self.ring_nbr_code(j))
+    }
+
+    /// `getAtomRingNbrCode` (in RDKit's 32-bit arithmetic).
+    fn ring_nbr_code(&self, i: usize) -> u32 {
+        self.atoms[i]
+            .nbr_ids
+            .iter()
+            .map(|&n| &self.atoms[n])
+            .filter(|a| a.is_ring_stereo_atom)
+            .fold(0u32, |code, a| {
+                code.wrapping_add((a.index as u32).wrapping_mul(10000).wrapping_add(1))
+            })
     }
 
     fn compare_bond_lists(&self, i: usize, j: usize, check_size: bool) -> i32 {
@@ -710,8 +725,14 @@ fn compare_ring_atoms_concerning_num_neighbors(r: &mut Ranker) {
 }
 
 /// Canonical atom ranks (`Canon::rankFragmentAtoms` over the whole
-/// molecule).  `ri` must be the molecule's ring info.
-pub fn rank_fragment_atoms(mol: &Molecule, ri: &RingInfo) -> Vec<usize> {
+/// molecule).  `ri` must be the molecule's ring info; empty lists in `marks`
+/// mean no marks.
+pub(crate) fn rank_fragment_atoms(
+    mol: &Molecule,
+    ri: &RingInfo,
+    marks: &StereoMarks,
+) -> Vec<usize> {
+    let marked = |list: &[bool], i: usize| list.get(i).copied().unwrap_or(false);
     let n = mol.num_atoms();
     if n == 0 {
         return Vec::new();
@@ -721,6 +742,7 @@ pub fn rank_fragment_atoms(mol: &Molecule, ri: &RingInfo) -> Vec<usize> {
         .map(|i| CanonAtom {
             index: i as i32,
             total_num_hs: mol.atom(i).total_hidden_hs(),
+            is_ring_stereo_atom: marked(&marks.ring_stereo_atoms, i),
             ..Default::default()
         })
         .collect();
@@ -728,7 +750,7 @@ pub fn rank_fragment_atoms(mol: &Molecule, ri: &RingInfo) -> Vec<usize> {
         let bond = mol.bond(b);
         let (s, e) = (bond.begin, bond.end);
         let bt = rd_bond_type(bond);
-        let st = rd_bond_stereo(bond);
+        let st = rd_bond_stereo(bond, marked(&marks.any_bonds, b));
         atoms[s].nbr_ids.push(e);
         atoms[s].degree += 1;
         atoms[e].nbr_ids.push(s);
@@ -779,14 +801,15 @@ pub fn rank_fragment_atoms(mol: &Molecule, ri: &RingInfo) -> Vec<usize> {
     let mut ring_atoms = 0usize;
     let mut branching_ring_atom = false;
     for i in 0..n {
-        let oi = p.order[i];
-        let nr = ri.num_atom_rings(oi);
+        let nr = ri.num_atom_rings(i);
         if nr > 0 {
-            if p.count[oi] > 2 {
-                sym_ring_atoms += p.count[oi] as usize;
+            // size of the partition the atom is in
+            let size = p.count[p.order[r.atoms[i].index as usize]];
+            if size > 2 {
+                sym_ring_atoms += 1;
             }
             ring_atoms += 1;
-            if nr > 1 && p.count[oi] > 1 {
+            if nr > 1 && size > 1 {
                 branching_ring_atom = true;
             }
         }

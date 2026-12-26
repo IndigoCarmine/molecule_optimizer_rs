@@ -1,4 +1,4 @@
-//! Conformer-search acceptance test vs RDKit 2026.09.1:
+//! Conformer-search acceptance test vs RDKit 2026.09.3:
 //! `EmbedMultipleConfs(numConfs=N, ETKDGv3, randomSeed=0xf00d)` followed by
 //! `MMFFOptimizeMoleculeConfs` / `UFFOptimizeMoleculeConfs(maxIters=2000)`;
 //! the global minimum must be the same structure with the same energy.

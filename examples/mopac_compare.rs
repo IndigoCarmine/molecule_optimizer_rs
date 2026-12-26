@@ -5,7 +5,8 @@
 //! Every SD record is one job, described by its properties: `JOB_ID`, `MODE`
 //! (`single`, or `minimize` = single point, then the EF minimization from the
 //! record's coordinates), `MAX_ITERS`, `FORCE_TOL` (gradient norm,
-//! kcal/mol/Å) and `PEPTIDE` (`1` = MOPAC's peptide correction). The total
+//! kcal/mol/Å), `PEPTIDE` (`1` = MOPAC's peptide correction) and
+//! `LEAVE_SADDLES` (`1` = `MinimizeOptions::leave_saddles`). The total
 //! charge is the sum of the formal charges. Output: one JSON object per
 //! record, in input order; `status` is `ok`, `parse_error`, `error` (with
 //! `message`) or `panic`.
@@ -51,6 +52,7 @@ fn run(m: &Molecule) -> Result<Value> {
         let opts = MinimizeOptions {
             max_iters: prop(m, "MAX_ITERS").parse().unwrap_or(defaults.max_iters),
             force_tol: prop(m, "FORCE_TOL").parse().unwrap_or(defaults.force_tol),
+            leave_saddles: prop(m, "LEAVE_SADDLES") == "1",
             ..defaults
         };
         let start = Instant::now();

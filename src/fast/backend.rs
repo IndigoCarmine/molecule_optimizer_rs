@@ -26,6 +26,11 @@ pub trait NonbondedBackend: Send + Sync {
     fn energy(&self, pos: &[f64]) -> NonbondedEnergy;
     /// Energy and gradient (gradient is *added* to `grad`).
     fn energy_grad(&self, pos: &[f64], grad: &mut [f64]) -> NonbondedEnergy;
+    /// `true` if evaluations mostly wait for another device, so that the
+    /// caller should compute its other terms at the same time.
+    fn is_offloaded(&self) -> bool {
+        false
+    }
     /// Called after each accepted minimizer step (pair-list maintenance).
     fn on_accepted_step(&self, _pos: &[f64]) {}
 }

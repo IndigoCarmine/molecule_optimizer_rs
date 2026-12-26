@@ -129,6 +129,9 @@ impl WgpuNonbonded {
 }
 
 impl NonbondedBackend for WgpuNonbonded {
+    fn is_offloaded(&self) -> bool {
+        true
+    }
     fn name(&self) -> &str {
         "wgpu-cluster"
     }

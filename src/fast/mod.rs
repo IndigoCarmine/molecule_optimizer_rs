@@ -312,6 +312,16 @@ impl FastForceField {
         &self.bonded
     }
 
+    /// `true` if the force field consists of bonded tables and exact pairs
+    /// only (no constraints, fixed atoms or custom terms).
+    #[cfg(feature = "gpu")]
+    pub(crate) fn is_plain_exact(&self) -> bool {
+        !matches!(self.nb, Nb::Other(_))
+            && self.opaque.is_empty()
+            && self.constraints.is_empty()
+            && self.fixed.is_empty()
+    }
+
     /// Number of contribs evaluated through their own (opaque) code.
     pub fn num_opaque(&self) -> usize {
         self.opaque.len()
@@ -339,6 +349,25 @@ impl FastForceField {
                     self.eval_segments::<G, E>(pos, g, false)
                 });
                 return rest + nb_acc;
+            }
+        }
+        if let Nb::Other(o) = &self.nb {
+            if o.is_offloaded() && !self.bonded.chunks.is_empty() {
+                let mut nb_grad = vec![0.0; if G { 3 * self.n } else { 0 }];
+                let (rest, nb) = rayon::join(
+                    || self.eval_segments::<G, E>(pos, grad, false),
+                    || {
+                        if G {
+                            o.energy_grad(pos, &mut nb_grad)
+                        } else {
+                            o.energy(pos)
+                        }
+                    },
+                );
+                for (g, x) in grad.iter_mut().zip(&nb_grad) {
+                    *g += x;
+                }
+                return rest + nb.total();
             }
         }
         self.eval_segments::<G, E>(pos, grad, true)

@@ -170,17 +170,17 @@ The energy is the exact one (all pairs), and convergence (no gradient component 
 
 | System | Atoms | `minimize_with` (L-BFGS, CPU) | Aggregate, CPU | Aggregate, GPU |
 |---|---|---|---|---|
-| 667 water | 2001 | 2.6 s | 2.4 s | 0.16 s |
-| 167 benzene | 2004 | 10.5 s | 2.2 s | 0.17 s |
-| 61 ibuprofen | 2013 | 24 s | 2.7 s | 0.23 s |
+| 667 water | 2001 | 2.6 s | 2.4 s | 0.15 s |
+| 167 benzene | 2004 | 10.5 s | 2.2 s | 0.14 s |
+| 61 ibuprofen | 2013 | 24 s | 2.7 s | 0.19 s |
 
 A droplet has very many minima, and each method ends in another one. A single fast descent ended slightly higher than plain L-BFGS for ibuprofen, so by default two descents are made and the lower minimum is kept (on the GPU side by side; `attempts: 1` takes about 0.7 of the time there and half on the CPU). Mean energies (kcal/mol, with standard errors) over many random starts:
 
 | System | `minimize_with` | GPU, one descent | GPU, best of two (default) |
 |---|---|---|---|
-| 667 water | -7813.3 ± 3.3 | -7813.4 ± 2.1 | -7822.3 ± 1.9 |
-| 167 benzene | 1628.7 ± 1.2 | 1624.5 ± 0.7 | 1621.3 ± 0.6 |
-| 61 ibuprofen | 638.8 ± 2.6 | 646.3 ± 2.8 | 634.6 ± 2.2 |
+| 667 water | -7813.3 ± 3.3 | -7813.4 ± 2.1 | -7822.8 ± 1.8 |
+| 167 benzene | 1628.7 ± 1.2 | 1624.5 ± 0.7 | 1621.5 ± 0.6 |
+| 61 ibuprofen | 638.8 ± 2.6 | 646.3 ± 2.8 | 636.0 ± 2.4 |
 
 UFF, MMFF and GAFF without constraints or custom terms are supported. The CPU takes over above 30,000 atoms and for systems with more than 65,000 different kinds of atom pairs, such as a large molecule in which every atom has its own charge.
 
@@ -214,7 +214,7 @@ Steps per second with MMFF94, RTX 5070 Ti (1000 chains) against 24 CPU threads (
 | 4 benzene | 48 | 2,000 | 7,700 | 3.9x |
 | imatinib | 68 | 800 | 3,300 | 4.2x |
 
-From 300 atoms on `basin_hopping_gpu` runs eight chains at a time with the method of `minimize_aggregate`, and few chains are fine: 24 chains with one move each take 0.8 s for 667 water molecules (CPU: 14 s).
+From 300 atoms on `basin_hopping_gpu` runs eight chains at a time with the method of `minimize_aggregate`, and few chains are fine: 24 chains with one move each take 0.6 s for 667 water molecules (CPU: 14 s).
 
 Below that the GPU needs a few hundred chains: with 24 chains it is slower than the CPU (ibuprofen). For molecules with few conformers, such as ibuprofen, a plain `conformer_search` finds the lowest one faster than basin hopping on the CPU, and about as fast as on the GPU. Basin hopping pays off for flexible molecules and for complexes: in 3 s it found minima of imatinib (0.1 kcal/mol), pentadecane (0.9) and ritonavir (2 to 6) below those of `conformer_search`.
 

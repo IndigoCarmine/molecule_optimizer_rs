@@ -175,15 +175,22 @@ fn atoms(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index)
     var g = vec4<f32>(0.0);
     if (live) {
         let at = pos[x + i].xyz;
-        for (var j = part; j < P.n; j += SPLIT) {
-            let k = pair_id(i, j);
-            if (k == 0u) {
-                continue;
+        let unit = ctl[rep].unit;
+        let n = P.n;
+        let ids = P.ids + i * (P.stride >> 1u);
+        let kinds = P.kinds;
+        for (var w = part; 2u * w < n; w += SPLIT) {
+            let word = idx[ids + w];
+            for (var h = 0u; h < 2u; h++) {
+                let k = (word >> (16u * h)) & 0xffffu;
+                if (k == 0u) {
+                    continue;
+                }
+                let d = vec3<f32>(at - pos[x + 2u * w + h].xyz) * unit;
+                let q = vecs[kinds + k];
+                let v = pair(dot(d, d), q.xyz, q.w != 0.0);
+                g += vec4<f32>(v.y * d, 0.5 * v.x);
             }
-            let d = vec3<f32>(at - pos[x + j].xyz) * ctl[rep].unit;
-            let q = vecs[P.kinds + k];
-            let v = pair(dot(d, d), q.xyz, q.w != 0.0);
-            g += vec4<f32>(v.y * d, 0.5 * v.x);
         }
     }
     w4[lid] = g;
@@ -554,56 +561,84 @@ fn invert(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index
 // direction
 // ---------------------------------------------------------------------------
 
+// partial products with g, the new y and (ALL) all y
+var<workgroup> w_hg: array<vec3<f32>, WG>;
+var<workgroup> w_hy: array<vec3<f32>, WG>;
+var<workgroup> w_all: array<array<vec3<f32>, M>, WG>;
+/// Invocations per atom.
+const TEAM: u32 = 8u;
+
 /// New s, y; products of the blocks with g and the new y (all y with ALL).
 @compute @workgroup_size(WG)
-fn apply(@builtin(global_invocation_id) id: vec3<u32>) {
-    rep = id.z;
-    let i = id.x;
-    if (i >= P.n || !running() || (!ALL && ctl[rep].accepted == 0u)) {
-        return;
-    }
+fn apply(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+    rep = wid.z;
+    let i = wid.x * (WG / TEAM) + lid / TEAM;
+    let part = lid % TEAM;
+    let live = i < P.n && running() && (ALL || ctl[rep].accepted == 1u);
     let g = row(ctl[rep].cur);
     let o = row(other());
-    let b = P.blocks + 3u * idx[P.place + 2u * i];
-    let list = idx[b];
-    let na = idx[b + 1u];
-    let first = rep * P.nblk + idx[b + 2u] + 9u * na * idx[P.place + 2u * i + 1u];
     let fresh = ctl[rep].fresh == 1u;
+    let head = ctl[rep].head;
+    let count = ctl[rep].count;
     var hg = vec3<f32>(0.0);
-    var hy = array<vec3<f32>, M>();
-    for (var k = 0u; k < na; k++) {
-        let j = idx[list + k];
-        let a = first + 3u * k;
-        let w = 3u * na;
-        let m = mat3x3<f32>(
-            blk[a], blk[a + w], blk[a + 2u * w],
-            blk[a + 1u], blk[a + w + 1u], blk[a + 2u * w + 1u],
-            blk[a + 2u], blk[a + w + 2u], blk[a + 2u * w + 2u],
-        );
-        let v = vecs[g + j].xyz;
-        hg += m * v;
-        if (fresh) {
-            hy[ctl[rep].head] += m * (v - vecs[o + j].xyz);
+    var hy = vec3<f32>(0.0);
+    if (ALL) {
+        for (var q = 0u; q < M; q++) {
+            w_all[lid][q] = vec3<f32>(0.0);
         }
-        if (ALL) {
-            for (var q = 0u; q < ctl[rep].count; q++) {
-                if (!fresh || q != ctl[rep].head) {
-                    hy[q] += m * vecs[row(VY + q) + j].xyz;
+    }
+    if (live) {
+        let b = P.blocks + 3u * idx[P.place + 2u * i];
+        let list = idx[b];
+        let na = idx[b + 1u];
+        let w = 3u * na;
+        let first = rep * P.nblk + idx[b + 2u] + 9u * na * idx[P.place + 2u * i + 1u];
+        for (var k = part; k < na; k += TEAM) {
+            let j = idx[list + k];
+            let a = first + 3u * k;
+            let m = mat3x3<f32>(
+                blk[a], blk[a + w], blk[a + 2u * w],
+                blk[a + 1u], blk[a + w + 1u], blk[a + 2u * w + 1u],
+                blk[a + 2u], blk[a + w + 2u], blk[a + 2u * w + 2u],
+            );
+            let v = vecs[g + j].xyz;
+            hg += m * v;
+            if (fresh) {
+                hy += m * (v - vecs[o + j].xyz);
+            }
+            if (ALL) {
+                for (var q = 0u; q < count; q++) {
+                    w_all[lid][q] += m * vecs[row(VY + q) + j].xyz;
                 }
             }
         }
     }
-    vecs[row(VH) + i] = vec4<f32>(hg, 0.0);
-    if (fresh) {
-        let h = ctl[rep].head;
-        vecs[row(VS + h) + i] = vec4<f32>(vec3<f32>(pos[half(ctl[rep].cur) + i].xyz - pos[half(other()) + i].xyz) * ctl[rep].unit, 0.0);
-        vecs[row(VY + h) + i] = vec4<f32>(vecs[g + i].xyz - vecs[o + i].xyz, 0.0);
-        vecs[row(VZ + h) + i] = vec4<f32>(hy[h], 0.0);
+    w_hg[lid] = hg;
+    w_hy[lid] = hy;
+    workgroupBarrier();
+    if (part != 0u || !live) {
+        return;
     }
+    for (var k = 1u; k < TEAM; k++) {
+        hg += w_hg[lid + k];
+        hy += w_hy[lid + k];
+    }
+    vecs[row(VH) + i] = vec4<f32>(hg, 0.0);
     if (ALL) {
-        for (var q = 0u; q < ctl[rep].count; q++) {
-            vecs[row(VZ + q) + i] = vec4<f32>(hy[q], 0.0);
+        for (var q = 0u; q < count; q++) {
+            var v = w_all[lid][q];
+            for (var k = 1u; k < TEAM; k++) {
+                v += w_all[lid + k][q];
+            }
+            vecs[row(VZ + q) + i] = vec4<f32>(v, 0.0);
         }
+    }
+    if (fresh) {
+        // (after the loop: this overwrites the oldest update)
+        let s = vec3<f32>(pos[half(ctl[rep].cur) + i].xyz - pos[half(other()) + i].xyz);
+        vecs[row(VS + head) + i] = vec4<f32>(s * ctl[rep].unit, 0.0);
+        vecs[row(VY + head) + i] = vec4<f32>(vecs[g + i].xyz - vecs[o + i].xyz, 0.0);
+        vecs[row(VZ + head) + i] = vec4<f32>(hy, 0.0);
     }
 }
 

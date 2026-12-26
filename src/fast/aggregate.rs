@@ -255,7 +255,8 @@ impl<'a> Blocks<'a> {
             let oop = self.form != Form::Gaff && kind == 3;
             for t in 0..idx[0].len() {
                 let k = self.curvature(kind, p, t);
-                if k == 0.0 {
+                // (some out-of-plane constants of MMFF are negative)
+                if k <= 0.0 {
                     continue;
                 }
                 let mut a = [Vector3::zeros(); 4];

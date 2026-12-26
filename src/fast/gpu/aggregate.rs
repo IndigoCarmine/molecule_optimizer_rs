@@ -15,8 +15,8 @@ use crate::fast::FastForceField;
 use crate::fast::aggregate::{self, AggregateOptions, AggregateResult, BLOCK_CUTOFF, Blocks};
 use crate::ff::ForceField;
 use rayon::prelude::*;
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 const SHADER: &str = include_str!("shaders/aggregate.wgsl");
 /// L-BFGS memory.
@@ -155,23 +155,43 @@ struct System {
 
 type Key = ([u32; 3], bool);
 
+/// Remembers the last values by a cheap hash: most pairs of an aggregate
+/// repeat a few hundred parameter sets.
+struct Memo(Vec<(Key, u16)>);
+
+impl Memo {
+    fn new() -> Memo {
+        Memo(vec![(([u32::MAX; 3], true), 0); 1024])
+    }
+
+    fn get(&mut self, k: Key, find: impl FnOnce() -> u16) -> u16 {
+        let h = (k.0[0] ^ k.0[1].rotate_left(11) ^ k.0[2].rotate_left(22))
+            .wrapping_mul(0x9e37_79b9)
+            >> 22;
+        let e = &mut self.0[h as usize];
+        if e.0 != k {
+            *e = (k, find());
+        }
+        e.1
+    }
+}
+
 /// Numbers of the distinct parameter sets (from 1) in an `n x n` matrix, two
-/// per word, and the sets. `None` if there are too many.
-fn pair_numbers(blocks: &Blocks, n: usize, stride: usize) -> Option<(Vec<u32>, Vec<Key>)> {
+/// per word (appended to `idx`), and the sets. `None` if there are too many.
+fn pair_numbers(blocks: &Blocks, n: usize, stride: usize, idx: &mut Vec<u32>) -> Option<Vec<Key>> {
     let key = |p: &crate::fast::source::Pair| (p.3.map(|x| (x as f32).to_bits()), p.2);
     let size = blocks.pairs.len().div_ceil(rayon::current_num_threads());
     let parts: Vec<_> = blocks.pairs.par_chunks(size.max(1)).collect();
-    let sets: Vec<HashMap<Key, u16>> = parts
+    let sets: Vec<HashSet<Key>> = parts
         .par_iter()
         .map(|c| {
-            let mut m = HashMap::new();
-            let mut last = None;
-            for p in *c {
-                let k = key(p);
-                if last != Some(k) {
-                    m.insert(k, 0);
-                    last = Some(k);
-                }
+            let mut m = HashSet::new();
+            let mut memo = Memo::new();
+            for k in c.iter().map(key) {
+                memo.get(k, || {
+                    m.insert(k);
+                    0
+                });
                 if m.len() > usize::from(u16::MAX) {
                     break;
                 }
@@ -179,37 +199,37 @@ fn pair_numbers(blocks: &Blocks, n: usize, stride: usize) -> Option<(Vec<u32>, V
             m
         })
         .collect();
-    let mut keys: Vec<Key> = sets.iter().flat_map(|m| m.keys().copied()).collect();
+    let mut keys: Vec<Key> = sets.into_iter().flatten().collect();
     keys.sort_unstable();
     keys.dedup();
     if keys.len() >= usize::from(u16::MAX) {
         return None;
     }
     let numbers: HashMap<Key, u16> = keys.iter().copied().zip(1..).collect();
-    let ids: Vec<AtomicU16> = (0..n * stride)
-        .into_par_iter()
-        .map(|_| AtomicU16::new(0))
-        .collect();
+    let start = idx.len();
+    idx.resize(start + n * stride / 2, 0);
+    // two pairs can share a word
+    let words = as_atomic(&mut idx[start..]);
     parts.par_iter().for_each(|c| {
-        let mut last = (([0; 3], false), 0);
+        let mut memo = Memo::new();
         for p in *c {
             let k = key(p);
-            if last.1 == 0 || last.0 != k {
-                last = (k, numbers[&k]);
-            }
+            let v = u32::from(memo.get(k, || numbers[&k]));
             let (i, j) = (p.0 as usize, p.1 as usize);
-            ids[i * stride + j].store(last.1, Ordering::Relaxed);
-            ids[j * stride + i].store(last.1, Ordering::Relaxed);
+            for at in [i * stride + j, j * stride + i] {
+                words[at / 2].fetch_or(v << (16 * (at % 2)), Ordering::Relaxed);
+            }
         }
     });
-    let words = ids
-        .par_chunks(2)
-        .map(|c| {
-            let [a, b] = [0, 1].map(|k| u32::from(c[k].load(Ordering::Relaxed)));
-            a | b << 16
-        })
-        .collect();
-    Some((words, keys))
+    Some(keys)
+}
+
+/// The same memory for several writers.
+fn as_atomic(v: &mut [u32]) -> &[AtomicU32] {
+    // Safety: same size and alignment (checked), and the exclusive borrow
+    // lasts as long as the result.
+    const { assert!(align_of::<AtomicU32>() == align_of::<u32>()) };
+    unsafe { std::slice::from_raw_parts(v.as_mut_ptr().cast(), v.len()) }
 }
 
 fn system(blocks: &Blocks) -> Option<System> {
@@ -243,51 +263,61 @@ fn system(blocks: &Blocks) -> Option<System> {
         })
         .collect();
     let nentries: usize = blocks.atoms.iter().map(|a| a.len() * a.len()).sum();
-    let mut lists: Vec<Vec<u32>> = vec![Vec::new(); nentries];
-    let mut slot = 0;
-    let mut nterms = 0;
-    for (kind, (atoms, _)) in blocks.src.kinds(blocks.form).iter().enumerate() {
-        let na = atoms.len();
-        let cnt = atoms[0].len();
-        nterms += cnt;
-        // stretch-bends do not enter the blocks
-        if blocks.form == Form::Mmff && kind == 2 {
-            slot += na * cnt;
-            continue;
-        }
-        for t in 0..cnt {
-            for (p, a) in atoms.iter().enumerate() {
-                for (q, b) in atoms.iter().enumerate() {
-                    let (a, b) = (blocks.place[a[t] as usize], blocks.place[b[t] as usize]);
-                    if a.0 == b.0 {
-                        let e = start[a.0] + a.1 * blocks.atoms[a.0].len() + b.1;
-                        lists[e].extend([u(slot + p), u(slot + q)]);
+    // counting first, then filling
+    let kinds = blocks.src.kinds(blocks.form);
+    let nterms = kinds.iter().map(|k| k.0[0].len()).sum();
+    let visit = |f: &mut dyn FnMut(usize, usize, usize)| {
+        let mut slot = 0;
+        for (kind, (atoms, _)) in kinds.iter().enumerate() {
+            let na = atoms.len();
+            // stretch-bends do not enter the blocks
+            if blocks.form == Form::Mmff && kind == 2 {
+                slot += na * atoms[0].len();
+                continue;
+            }
+            for t in 0..atoms[0].len() {
+                for (p, a) in atoms.iter().enumerate() {
+                    let a = blocks.place[a[t] as usize];
+                    let row = start[a.0] + a.1 * blocks.atoms[a.0].len();
+                    for (q, b) in atoms.iter().enumerate() {
+                        let b = blocks.place[b[t] as usize];
+                        if a.0 == b.0 {
+                            f(row + b.1, slot + p, slot + q);
+                        }
                     }
                 }
+                slot += na;
             }
-            slot += na;
         }
+    };
+    let mut first = vec![0; nentries + 1];
+    visit(&mut |e, _, _| first[e + 1] += 2);
+    let mut at = t.idx.len();
+    for f in &mut first {
+        at += *f;
+        *f = at;
     }
-    let mut firsts = Vec::with_capacity(nentries);
-    for l in &lists {
-        let f = u(t.idx.len());
-        t.idx.extend(l);
-        firsts.push([f, u(t.idx.len())]);
-    }
+    t.idx.resize(at, 0);
+    let mut end = first.clone();
+    visit(&mut |e, p, q| {
+        t.idx[end[e]] = u(p);
+        t.idx[end[e] + 1] = u(q);
+        end[e] += 2;
+    });
     let entries = t.idx.len();
     for (b, a) in blocks.atoms.iter().enumerate() {
         let at = t.idx[head + 3 * b + 2];
         for (i, &ai) in a.iter().enumerate() {
             for (j, &aj) in a.iter().enumerate() {
-                let [f, l] = firsts[start[b] + i * a.len() + j];
+                let e = start[b] + i * a.len() + j;
+                let (f, l) = (u(first[e]), u(first[e + 1]));
                 let to = at + u(9 * i * a.len() + 3 * j);
                 t.idx.extend([u(ai), u(aj), to, u(3 * a.len()), f, l]);
             }
         }
     }
     let ids = t.idx.len();
-    let (words, keys) = pair_numbers(blocks, n, stride)?;
-    t.idx.extend(words);
+    let keys = pair_numbers(blocks, n, stride, &mut t.idx)?;
     let mut kinds = vec![[0.0; 4]];
     for (p, flag) in keys {
         let [a, b, c] = p.map(f32::from_bits);
@@ -345,6 +375,9 @@ struct Device {
     pos: wgpu::Buffer,
     vecs: wgpu::Buffer,
     ctl: wgpu::Buffer,
+    /// The inverse blocks, read back by a test.
+    #[cfg_attr(not(test), allow(dead_code))]
+    blk: wgpu::Buffer,
     group: wgpu::BindGroup,
     back: [wgpu::Buffer; 2],
 }
@@ -546,6 +579,7 @@ impl Device {
             pos,
             vecs,
             ctl,
+            blk,
             group,
             back: [0, 1].map(|_| util::readback(ctx, "aggregate readback", lanes * (CTL + 48 * n))),
         })
@@ -559,6 +593,7 @@ impl Device {
             "bonded" | "internals" => grid(self.nterms.div_ceil(64)),
             "assemble" => grid(self.nentries.div_ceil(64)),
             "atoms" | "diagonal" => [u(n.div_ceil(64 / SPLIT)), 1],
+            "apply" => [u(n.div_ceil(8)), 1],
             "invert" => [self.params.nblocks, 1],
             "dots" => [u(ndots.div_ceil(64)), u(n.div_ceil(SLICE))],
             "control" | "solve" => [1, 1],
@@ -824,6 +859,49 @@ mod tests {
         assert!(c.converged && g.converged, "{c:?} {g:?}");
         assert_eq!(g.energy, ff.energy(&y));
         assert!(g.energy < e - 0.8 * (e - c.energy), "{e} {c:?} {g:?}");
+    }
+
+    /// The inverse blocks of the shader against those of the CPU.
+    #[test]
+    fn blocks_match_cpu() {
+        let Ok(ctx) = GpuContext::new_blocking() else {
+            eprintln!("note: skipping GPU test: no adapter");
+            return;
+        };
+        let gpu = GpuMinimizer::new(&ctx);
+        let mol = aggregate();
+        let b = MmffBuilder {
+            ignore_interfrag_interactions: false,
+            ..Default::default()
+        };
+        let ff = FastBuilder::new(b, FastOptions::exact())
+            .build_fast(&mol, &[])
+            .unwrap();
+        let a = Aggregate::new(&gpu, &ff, 1).unwrap();
+        let x = mol.flat_coords();
+        let opts = AggregateOptions {
+            max_iters: 1,
+            ..Default::default()
+        };
+        let d = a.device.as_ref().unwrap();
+        let mut start = Some(x.clone());
+        d.run(&opts, false, &mut |_, _| start.take().map(|x| (x, 0.3, 0)));
+        let len: usize = a.blocks.atoms.iter().map(|b| 9 * b.len() * b.len()).sum();
+        let back = util::readback(&ctx, "blocks", 4 * len);
+        let mut enc = ctx.device().create_command_encoder(&Default::default());
+        enc.copy_buffer_to_buffer(&d.blk, 0, &back, 0, 4 * len as u64);
+        ctx.queue().submit([enc.finish()]);
+        util::map_blocking(&ctx, &back, 4 * len);
+        let mut got = vec![0f32; len];
+        util::read_mapped(&back, 0, &mut got);
+        let mut at = 0;
+        for h in a.blocks.inverse(&x, opts.damping) {
+            let top = h.amax();
+            for (g, h) in got[at..at + h.len()].iter().zip(h.iter()) {
+                assert!((f64::from(*g) - h).abs() < 5e-4 * top, "{g} {h} {top}");
+            }
+            at += h.len();
+        }
     }
 
     #[test]

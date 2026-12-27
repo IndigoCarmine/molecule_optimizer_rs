@@ -76,6 +76,7 @@ let ff = builder.build(&mol, &[])?;
 - Partial charges are supplied by the caller (the paper uses RESP or AM1-BCC charges; `mopac::am1_bcc_charges` computes the latter). Without charges there is no electrostatic term and `assign` reports a warning.
 - Bond and angle parameters missing from the table are estimated with the empirical rules of the paper (eqs. 3-6); torsions fall back to the entry of the equivalent paired types or of the basic types. `GaffAssignment` lists every such term.
 - Water needs GAFF 1.81: the GAFF2 files have no van der Waals parameters for it.
+- The van der Waals parameters of hydroxyl hydrogens (`ho`) are zero in GAFF 1.81, so that a minimization can pull the hydrogen onto a negative atom, down to energies below -1e7 kcal/mol. The parameters of GAFF2 are used for them instead; minimized energies of molecules with such hydrogens change by 0.03 kcal/mol (median). For the published energy function set `original_ho: true`.
 - `strict: true` turns missing parameters into an error (see below).
 - 1-4 interactions are scaled by 1/2 (van der Waals) and 1/1.2 (electrostatics); there is no cutoff. `FastBuilder` works in exact mode; the approximate non-bonded mode and soft-core potentials do not support GAFF yet. `GpuMinimizer` does (see [GPU](#gpu-optional)).
 

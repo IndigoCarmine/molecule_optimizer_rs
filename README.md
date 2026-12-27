@@ -24,7 +24,7 @@ Much of this crate is a Rust port of code from two open-source projects. It is a
 - **Force fields**: UFF, MMFF94 / MMFF94s and GAFF (1.81, 2.11, 2.2.30) with analytic gradients, energy breakdown by term, distance / angle / dihedral / position constraints, and user-defined terms (`ff::custom`).
 - **Semi-empirical QM** (`mopac`): AM1 heat of formation, analytic gradient, atomic charges, dipole and orbital energies for closed-shell molecules, usable everywhere a force field is.
 - **AM1-BCC charges** (`mopac::am1_bcc_charges`) for GAFF.
-- **Fast exact path**: `FastBuilder` compiles a force field into SIMD-friendly tables (AVX selected at runtime), giving the same energies as the reference path at lower cost; an optional approximate nonbonded mode (cutoffs, reaction field / PME) is available for large systems.
+- **Fast exact path**: all calculations with UFF, MMFF and GAFF use SIMD tables (AVX selected at runtime), with the same energies as the plain terms at lower cost; an optional approximate nonbonded mode (`FastBuilder`: cutoffs, reaction field / PME) is available for large systems.
 - **GPU** (optional `gpu` feature: Vulkan, Metal, DX12): whole minimizations of many small molecules, and the nonbonded terms of the approximate mode; see [GPU](#gpu-optional).
 - **MACE** (optional `mace` feature): the MACE machine-learned potential evaluated with libtorch through `tch`, usable wherever a force field is accepted.
 - **Minimization**: RDKit's BFGS (line search, gradient scaling and convergence criteria), L-BFGS for large systems, MOPAC's eigenvector following (EF) for expensive energy functions.
@@ -316,15 +316,22 @@ let r = job.await?; // r.status == MinimizeStatus::Cancelled
 
 Endless mode applies to `optimize` / `optimize_batch` / `optim::minimize`; scans, conformer and assembly searches always terminate.
 
-### Fast path
+### Exact and approximate mode
+
+UFF, MMFF and GAFF use the exact mode in every calculation on the CPU: SIMD tables of all pairs, no approximation. It needs no setting. `FastBuilder` adds what is not the default:
 
 ```rust
 use molecule_optimizer_rs::fast::{FastBuilder, FastOptions};
 use molecule_optimizer_rs::ff::mmff::MmffBuilder;
 
-let builder = Arc::new(FastBuilder::new(MmffBuilder::default(), FastOptions::exact()));
-// use it anywhere a force-field builder is accepted
+// large or periodic systems: cutoff, reaction field or PME (UFF and MMFF)
+let approx = FastBuilder::new(MmffBuilder::default(), FastOptions::approximate().cutoff(12.0));
+// many calculations of the same molecules: exact, keeps atom types and parameters
+let cached = FastBuilder::new(MmffBuilder::default(), FastOptions::exact());
+// both are accepted wherever a force-field builder is
 ```
+
+`build` returns the same energy function as a list of terms that are evaluated one by one, for inspecting or extending it.
 
 ### 2D depiction
 

@@ -317,10 +317,13 @@ impl<T: ForceField + ?Sized> ForceField for Arc<T> {
 pub trait ForceFieldBuilder: Send + Sync {
     /// Short name, e.g. `"UFF"`.
     fn name(&self) -> &str;
-    /// Builds a force field for `mol` with additional `constraints`.
+    /// Builds a force field for `mol` with additional `constraints` as a
+    /// list of terms, evaluated one by one: for inspecting or extending it.
+    /// [`ForceFieldBuilder::build_dyn`] is faster.
     fn build(&self, mol: &Molecule, constraints: &[Constraint]) -> Result<ContribForceField>;
     /// Builds a force field as a trait object. Builders whose force field is
-    /// not a [`ContribForceField`] (e.g. the fast path) override this; the
+    /// not a [`ContribForceField`] override this, as do UFF, MMFF and GAFF,
+    /// which return the exact mode of [`crate::fast`]; the
     /// calculations in [`crate::calc`] always call it.
     fn build_dyn(&self, mol: &Molecule, constraints: &[Constraint]) -> Result<Box<dyn ForceField>> {
         Ok(Box::new(self.build(mol, constraints)?))

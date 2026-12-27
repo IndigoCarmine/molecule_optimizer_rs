@@ -42,7 +42,7 @@ fn texts(w: &[Warning]) -> Vec<String> {
 
 /// `b` and its fast versions agree on `m`; returns the warnings and gradient.
 fn check<B: ForceFieldBuilder + Clone + 'static>(b: &B, m: &Molecule) -> (Vec<Warning>, Vec<f64>) {
-    let ff = b.build_dyn(m, &[]).unwrap();
+    let ff = b.build(m, &[]).unwrap();
     let x = m.flat_coords();
     let mut g = vec![0.0; x.len()];
     let e = ff.energy_grad(&x, &mut g);

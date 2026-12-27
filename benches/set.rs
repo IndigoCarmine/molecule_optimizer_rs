@@ -5,14 +5,26 @@
 //! `cargo bench --bench set`
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use molecule_optimizer_rs::Molecule;
 use molecule_optimizer_rs::fast::{FastBuilder, FastOptions};
 use molecule_optimizer_rs::ff::mmff::{MmffBuilder, mmff_has_all_params};
 use molecule_optimizer_rs::ff::uff::UffBuilder;
-use molecule_optimizer_rs::ff::{ForceField, ForceFieldBuilder};
+use molecule_optimizer_rs::ff::{Constraint, ContribForceField, ForceField, ForceFieldBuilder};
 use molecule_optimizer_rs::io;
 use molecule_optimizer_rs::optim::{MinimizeOptions, NoObserver, minimize};
+use molecule_optimizer_rs::{Molecule, Result};
 use std::hint::black_box;
+
+/// The terms of `B` evaluated one by one, the reference for the exact mode.
+struct Plain<B>(B);
+
+impl<B: ForceFieldBuilder> ForceFieldBuilder for Plain<B> {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+    fn build(&self, mol: &Molecule, constraints: &[Constraint]) -> Result<ContribForceField> {
+        self.0.build(mol, constraints)
+    }
+}
 
 fn load() -> Vec<Molecule> {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/benches/data/set/initial.sdf");
@@ -24,7 +36,11 @@ fn bench(c: &mut Criterion) {
     let mmff_mols: Vec<&Molecule> = all.iter().filter(|m| mmff_has_all_params(m)).collect();
     let uff_mols: Vec<&Molecule> = all.iter().collect();
     let cases: Vec<(&str, Box<dyn ForceFieldBuilder>, &Vec<&Molecule>)> = vec![
-        ("MMFF94", Box::new(MmffBuilder::default()), &mmff_mols),
+        (
+            "MMFF94",
+            Box::new(Plain(MmffBuilder::default())),
+            &mmff_mols,
+        ),
         (
             "MMFF94/fast",
             Box::new(FastBuilder::new(
@@ -33,7 +49,7 @@ fn bench(c: &mut Criterion) {
             )),
             &mmff_mols,
         ),
-        ("UFF", Box::new(UffBuilder::default()), &uff_mols),
+        ("UFF", Box::new(Plain(UffBuilder::default())), &uff_mols),
         (
             "UFF/fast",
             Box::new(FastBuilder::new(

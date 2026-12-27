@@ -90,7 +90,18 @@ pub struct GaffBuilder {
     /// Fail where parameters are missing (default `false`: leave the atoms
     /// and terms out, see [`crate::ff::ForceField::warnings`]).
     pub strict: bool,
+    /// Use the van der Waals parameters of the hydroxyl hydrogen (`ho`) as
+    /// published with GAFF 1.81, which are zero (default `false`: those of
+    /// GAFF2). With zero nothing keeps the charge of the hydrogen off that of
+    /// a nearby atom, and minimizations can end with both on one point.
+    pub original_ho: bool,
 }
+
+/// Van der Waals parameters of `ho` in GAFF 2.11 and 2.2.30.
+const HO_VDW: VdwParam = VdwParam {
+    r_star: 0.3019,
+    eps: 0.0047,
+};
 
 impl Default for GaffBuilder {
     fn default() -> Self {
@@ -109,6 +120,7 @@ impl GaffBuilder {
             coulomb_constant: COULOMB_CONSTANT,
             ignore_interfrag_interactions: false,
             strict: false,
+            original_ho: false,
         }
     }
 
@@ -151,7 +163,12 @@ impl ForceFieldBuilder for GaffBuilder {
             return Err(Error::InvalidArgument("molecule has no coordinates".into()));
         }
         self.check_charges(mol)?;
-        let (mut a, terms) = builder::parameterize(mol, self.variant)?;
+        let (mut a, mut terms) = builder::parameterize(mol, self.variant)?;
+        if !self.original_ho {
+            for (v, _) in terms.vdw.iter_mut().zip(&a.types).filter(|x| x.1 == "ho") {
+                *v = Some(HO_VDW);
+            }
+        }
         if self.charges.is_none() {
             a.warnings.push(NO_CHARGES.into());
         }

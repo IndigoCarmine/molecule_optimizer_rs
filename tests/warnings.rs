@@ -111,7 +111,7 @@ fn same_warning_from_every_force_field() {
 }
 
 #[test]
-fn gaff2_water_does_not_collapse() {
+fn gaff_warns_about_water() {
     let mut m = Molecule::new();
     for k in 0..2 {
         let d = 2.8 * k as f64;
@@ -136,9 +136,27 @@ fn gaff2_water_does_not_collapse() {
         ),
         "{t:?}"
     );
-    assert!(t[2].contains("GAFF 1.81"), "{t:?}");
+    assert_eq!(
+        t[2],
+        "GAFF2: water (2 molecules) has no van der Waals parameters in GAFF2; GAFF 1.81 includes those of TIP3P"
+    );
     let r = calc::optimize::optimize(&m, &b, &OptimizeOptions::default()).unwrap();
     assert!(r.energy.abs() < 1.0, "{}", r.energy);
+    // GAFF 1.81 has the parameters, and says where they come from
+    let b = GaffBuilder {
+        variant: GaffVariant::Gaff,
+        strict: true,
+        ..b
+    };
+    let (w, _) = check(&b, &m);
+    assert_eq!(w.len(), 1);
+    assert_eq!(w[0].kind, WarningKind::Note);
+    let text = w[0].to_string();
+    assert!(
+        text.starts_with("GAFF: water (2 molecules) has the van der Waals parameters of TIP3P"),
+        "{text}"
+    );
+    assert_eq!(b.assign(&m).unwrap().warnings, [w[0].what.clone()]);
 }
 
 #[test]

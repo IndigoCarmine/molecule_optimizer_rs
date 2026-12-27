@@ -828,6 +828,39 @@ fn optimization_and_strict_mode() {
 }
 
 #[test]
+fn hydroxyl_hydrogens_do_not_collapse() {
+    use crate::calc::{self, OptimizeOptions};
+    use crate::ff::mmff::{MmffMolProperties, MmffVariant};
+    let ho = |v| {
+        let p = GaffParams::get(v);
+        p.vdw(p.id("ho").unwrap()).unwrap()
+    };
+    assert_eq!(ho(GaffVariant::Gaff).eps, 0.0);
+    assert_eq!(ho(GaffVariant::Gaff211), HO_VDW);
+    assert_eq!(ho(GaffVariant::Gaff2), HO_VDW);
+    let text = std::fs::read_to_string("tests/data/mopac/bcc.sdf").unwrap();
+    let mut n = 0;
+    for m in crate::io::molfile::read_sdf_lenient(&text)
+        .into_iter()
+        .flatten()
+    {
+        if !["CS(=O)(=O)O", "CP(=O)(O)O", "CP(=O)([O-])O"].contains(&&m.name[..]) {
+            continue;
+        }
+        n += 1;
+        let q = MmffMolProperties::new(&m, MmffVariant::Mmff94).unwrap();
+        let mut b = GaffBuilder::default().with_charges(q.partial_charges().to_vec());
+        let mut o = OptimizeOptions::default();
+        o.minimize.max_iters = 2000;
+        let e = |b: &GaffBuilder| calc::optimize::optimize(&m, b, &o).unwrap().energy;
+        assert!(e(&b).abs() < 1e3, "{}: {}", m.name, e(&b));
+        b.original_ho = true;
+        assert!(e(&b) < -1e6, "{}: {}", m.name, e(&b));
+    }
+    assert_eq!(n, 3);
+}
+
+#[test]
 fn missing_parameters_are_estimated() {
     // F-Br is in no parameter file: bond from eq. (3), using eq. (4)
     let mut m = Molecule::new();

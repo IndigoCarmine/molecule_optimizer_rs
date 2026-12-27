@@ -66,9 +66,6 @@ impl GaffAssignment {
         self.missing_bonds.iter().for_each(|t| w.term(t, ty));
         self.missing_angles.iter().for_each(|t| w.term(t, ty));
         self.missing_torsions.iter().for_each(|t| w.term(t, ty));
-        if self.untyped.iter().any(|&i| self.types[i] == "ow") {
-            w.note("only the parameters of GAFF 1.81 include water".into());
-        }
         self.warnings.iter().for_each(|t| w.note(t.clone()));
         w.finish()
     }
@@ -184,6 +181,16 @@ pub(crate) fn parameterize(
         missing_torsions: Vec::new(),
         warnings: typing.warnings,
     };
+    let waters = a.types.iter().filter(|t| *t == "ow").count();
+    if waters > 0 {
+        let text = if variant == GaffVariant::Gaff {
+            "has the van der Waals parameters of TIP3P, made for the charges -0.834 (O) and 0.417 (H); those of its hydrogens are zero"
+        } else {
+            "has no van der Waals parameters in GAFF2; GAFF 1.81 includes those of TIP3P"
+        };
+        a.warnings
+            .push(format!("water ({waters} molecules) {text}"));
+    }
     let mut terms = Terms {
         bonds: Vec::new(),
         angles: Vec::new(),

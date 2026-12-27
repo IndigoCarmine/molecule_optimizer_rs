@@ -15,10 +15,10 @@ use molecule_optimizer_rs::calc::{
 use molecule_optimizer_rs::fast::{FastBuilder, FastForceField, FastOptions};
 use molecule_optimizer_rs::ff::mmff::{DielectricModel, MmffBuilder, MmffVariant};
 use molecule_optimizer_rs::ff::uff::UffBuilder;
-use molecule_optimizer_rs::ff::{Constraint, ForceField, ForceFieldBuilder};
+use molecule_optimizer_rs::ff::{Constraint, ContribForceField, ForceField, ForceFieldBuilder};
 use molecule_optimizer_rs::io::{molfile::read_sdf_lenient, read_molfile};
 use molecule_optimizer_rs::optim::{MinimizeOptions, NoObserver, minimize};
-use molecule_optimizer_rs::{Atom, Molecule};
+use molecule_optimizer_rs::{Atom, Molecule, Result};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -797,13 +797,28 @@ fn builder_api() {
 // calc integration
 // ---------------------------------------------------------------------------
 
+/// The terms of `B` evaluated one by one, the reference for the exact mode.
+struct Plain<B>(B);
+
+impl<B: ForceFieldBuilder> ForceFieldBuilder for Plain<B> {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+    fn build(&self, mol: &Molecule, constraints: &[Constraint]) -> Result<ContribForceField> {
+        self.0.build(mol, constraints)
+    }
+}
+
 #[test]
 fn calc_with_fast_builder() {
     let mol = paracetamol();
     let fast = FastBuilder::new(MmffBuilder::default(), FastOptions::exact());
-    let plain = MmffBuilder::default();
+    let plain = Plain(MmffBuilder::default());
     let a = calc::optimize::optimize(&mol, &fast, &OptimizeOptions::default()).unwrap();
     let b = calc::optimize::optimize(&mol, &plain, &OptimizeOptions::default()).unwrap();
+    // the default of the force fields is the exact mode
+    let d = calc::optimize::optimize(&mol, &MmffBuilder::default(), &OptimizeOptions::default());
+    assert_eq!(d.unwrap().coords, a.coords);
     assert!(
         (a.energy - b.energy).abs() < 1e-6,
         "{} vs {}",

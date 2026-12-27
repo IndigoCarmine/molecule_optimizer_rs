@@ -11,16 +11,28 @@
 //!   perturbed copies of paracetamol.
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use molecule_optimizer_rs::Molecule;
 use molecule_optimizer_rs::calc::OptimizeOptions;
 use molecule_optimizer_rs::fast::{FastBuilder, FastOptions};
 use molecule_optimizer_rs::ff::mmff::MmffBuilder;
 use molecule_optimizer_rs::ff::uff::UffBuilder;
-use molecule_optimizer_rs::ff::{ForceField, ForceFieldBuilder};
+use molecule_optimizer_rs::ff::{Constraint, ContribForceField, ForceField, ForceFieldBuilder};
 use molecule_optimizer_rs::tasks::{Engine, EngineConfig};
+use molecule_optimizer_rs::{Molecule, Result};
 use std::hint::black_box;
 use std::sync::Arc;
 use std::time::Duration;
+
+/// The terms of `B` evaluated one by one, the reference for the exact mode.
+struct Plain<B>(B);
+
+impl<B: ForceFieldBuilder> ForceFieldBuilder for Plain<B> {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+    fn build(&self, mol: &Molecule, constraints: &[Constraint]) -> Result<ContribForceField> {
+        self.0.build(mol, constraints)
+    }
+}
 
 fn load(path: &str) -> Option<Molecule> {
     let p = format!("{}/{path}", env!("CARGO_MANIFEST_DIR"));
@@ -89,7 +101,7 @@ fn bench_eg(c: &mut Criterion) {
         ];
         for (ffname, contrib, fast, scalar) in &builders {
             let ffs: Vec<(&str, Box<dyn ForceField>)> = vec![
-                ("contrib", contrib.build_dyn(&mol, &[]).unwrap()),
+                ("contrib", Box::new(contrib.build(&mol, &[]).unwrap())),
                 ("fast", fast.build_dyn(&mol, &[]).unwrap()),
                 ("fast-scalar", scalar.build_dyn(&mol, &[]).unwrap()),
             ];
@@ -142,7 +154,7 @@ fn bench_batch(c: &mut Criterion) {
         .warm_up_time(Duration::from_secs(1))
         .measurement_time(Duration::from_secs(8));
     let cases: Vec<(&str, &str, Arc<dyn ForceFieldBuilder>)> = vec![
-        ("MMFF", "contrib", Arc::new(MmffBuilder::default())),
+        ("MMFF", "contrib", Arc::new(Plain(MmffBuilder::default()))),
         (
             "MMFF",
             "fast",
@@ -151,7 +163,7 @@ fn bench_batch(c: &mut Criterion) {
                 FastOptions::exact(),
             )),
         ),
-        ("UFF", "contrib", Arc::new(UffBuilder::default())),
+        ("UFF", "contrib", Arc::new(Plain(UffBuilder::default()))),
         (
             "UFF",
             "fast",

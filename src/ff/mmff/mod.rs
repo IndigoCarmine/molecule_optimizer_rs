@@ -25,7 +25,7 @@ pub use typer::MmffMolProperties;
 
 use crate::core::Molecule;
 use crate::error::{Error, Result};
-use crate::ff::{Constraint, ContribForceField, ForceFieldBuilder};
+use crate::ff::{Constraint, ContribForceField, ForceField, ForceFieldBuilder};
 
 /// RDKit `MDYNE_A_TO_KCAL_MOL`.
 pub const MDYNE_A_TO_KCAL_MOL: f64 = 143.9325;
@@ -147,6 +147,10 @@ impl ForceFieldBuilder for MmffBuilder {
     fn build(&self, mol: &Molecule, constraints: &[Constraint]) -> Result<ContribForceField> {
         let props = MmffMolProperties::new(mol, self.variant)?;
         self.build_with_properties(mol, &props, constraints)
+    }
+    /// The [exact fast path](crate::fast): the same energy function.
+    fn build_dyn(&self, mol: &Molecule, constraints: &[Constraint]) -> Result<Box<dyn ForceField>> {
+        crate::fast::build_exact(self, mol, constraints)
     }
 }
 

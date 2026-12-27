@@ -573,6 +573,10 @@ const CACHE_CAPACITY: usize = 256;
 /// bonded tables) is cached per molecular graph, so that scan points and
 /// conformers of one molecule only redo the position-dependent nonbonded
 /// pair selection and the constraints.
+///
+/// The UFF, MMFF and GAFF builders themselves already use the exact mode in
+/// all calculations. Wrap them for this cache, for the approximate mode, or
+/// for the GPU, which needs [`FastBuilder::build_fast`].
 pub struct FastBuilder<B: ForceFieldBuilder + 'static> {
     inner: B,
     opts: FastOptions,
@@ -780,6 +784,16 @@ impl<B: ForceFieldBuilder + 'static> FastBuilder<B> {
             simd,
         }))
     }
+}
+
+/// The exact mode for one molecule: what the force fields of this crate return
+/// from [`ForceFieldBuilder::build_dyn`].
+pub(crate) fn build_exact<B: ForceFieldBuilder + Clone + 'static>(
+    builder: &B,
+    mol: &Molecule,
+    constraints: &[Constraint],
+) -> Result<Box<dyn ForceField>> {
+    FastBuilder::new(builder.clone(), FastOptions::exact()).build_dyn(mol, constraints)
 }
 
 impl<B: ForceFieldBuilder + 'static> ForceFieldBuilder for FastBuilder<B> {

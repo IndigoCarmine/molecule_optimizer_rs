@@ -33,7 +33,7 @@ pub mod torsion_angle;
 
 use crate::core::Molecule;
 use crate::error::{Error, Result};
-use crate::ff::{Constraint, ContribForceField, ForceFieldBuilder};
+use crate::ff::{Constraint, ContribForceField, ForceField, ForceFieldBuilder};
 
 pub use angle_bend::AngleBendContrib;
 pub use atom_typer::atom_label;
@@ -135,6 +135,10 @@ impl ForceFieldBuilder for UffBuilder {
         ff.add_warnings(missing(mol, &params));
         ff.add_constraints(&mol.coords, constraints);
         Ok(ff)
+    }
+    /// The [exact fast path](crate::fast): the same energy function.
+    fn build_dyn(&self, mol: &Molecule, constraints: &[Constraint]) -> Result<Box<dyn ForceField>> {
+        crate::fast::build_exact(self, mol, constraints)
     }
 }
 

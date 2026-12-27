@@ -15,7 +15,7 @@ use super::GpuContext;
 use super::util::{self, Bind, Const};
 use crate::error::{Error, Result};
 use crate::fast::FastForceField;
-pub(super) use crate::fast::source::{Form, Source, u};
+pub(super) use crate::fast::source::{Form, Pairs, Source, u};
 use crate::ff::ForceField;
 use crate::optim::{MinimizeOptions, MinimizeStatus, NoObserver, minimize_with};
 use rayon::prelude::*;
@@ -185,7 +185,8 @@ impl Tables {
         let hdr = packed.hdr as usize;
         // pair list, each pair in the rows of both atoms
         let mut rows: Vec<Vec<(u32, [f32; 3])>> = vec![Vec::new(); n];
-        for (i, j, flag, p) in src.pairs(form) {
+        let pairs = Pairs::new(src, form);
+        for (i, j, flag, p) in (0..pairs.len()).map(|t| pairs.get(t)) {
             let p = p.map(|x| x as f32);
             let f = u32::from(flag) << 31;
             rows[i as usize].push((j | f, p));

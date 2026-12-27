@@ -16,6 +16,7 @@ pub mod mmff;
 pub mod softcore;
 pub mod uff;
 pub mod utils;
+pub mod warning;
 
 use crate::core::Molecule;
 use crate::error::Result;
@@ -24,6 +25,7 @@ use std::sync::{Arc, Mutex};
 
 pub use assign::{Assignment, ForceFieldKind, assign};
 pub use constraints::Constraint;
+pub use warning::{Warning, WarningKind};
 
 /// One energy term.
 pub trait Contrib: Send + Sync {
@@ -219,6 +221,11 @@ pub trait ForceField: Send + Sync {
     /// Called by the minimizers after each accepted step (e.g. to update
     /// neighbor lists). Default: nothing.
     fn on_accepted_step(&self, _pos: &[f64]) {}
+    /// Atoms and terms that were left out because the force field has no
+    /// parameters for them (see [`warning`]).
+    fn warnings(&self) -> &[Warning] {
+        &[]
+    }
     /// Largest distance any single point may move in one BFGS / L-BFGS line
     /// search (the trial step is scaled down to it, like ASE's `maxstep`),
     /// or `None` (default) for RDKit's behavior (only the overall step
@@ -265,6 +272,9 @@ impl<T: ForceField + ?Sized> ForceField for Box<T> {
     fn on_accepted_step(&self, pos: &[f64]) {
         (**self).on_accepted_step(pos)
     }
+    fn warnings(&self) -> &[Warning] {
+        (**self).warnings()
+    }
     fn max_point_step(&self) -> Option<f64> {
         (**self).max_point_step()
     }
@@ -294,6 +304,9 @@ impl<T: ForceField + ?Sized> ForceField for Arc<T> {
     }
     fn on_accepted_step(&self, pos: &[f64]) {
         (**self).on_accepted_step(pos)
+    }
+    fn warnings(&self) -> &[Warning] {
+        (**self).warnings()
     }
     fn max_point_step(&self) -> Option<f64> {
         (**self).max_point_step()
@@ -420,6 +433,7 @@ pub struct ContribForceField {
     /// Term count above which evaluation uses rayon (0 = never).
     pub parallel_threshold: usize,
     grad_bufs: GradBufs,
+    warnings: Vec<Warning>,
 }
 
 impl std::fmt::Debug for ContribForceField {
@@ -443,6 +457,7 @@ impl ContribForceField {
             fixed: Vec::new(),
             parallel_threshold: DEFAULT_PARALLEL_THRESHOLD,
             grad_bufs: GradBufs::default(),
+            warnings: Vec::new(),
         }
     }
     pub fn add_contrib(&mut self, mut c: Box<dyn Contrib>) {
@@ -454,6 +469,10 @@ impl ContribForceField {
         for c in cs {
             self.add_contrib(c);
         }
+    }
+    /// Records what was left out (see [`ForceField::warnings`]).
+    pub fn add_warnings(&mut self, w: impl IntoIterator<Item = Warning>) {
+        self.warnings.extend(w);
     }
     pub fn contribs(&self) -> &[Box<dyn Contrib>] {
         &self.contribs
@@ -497,6 +516,9 @@ impl ContribForceField {
 }
 
 impl ForceField for ContribForceField {
+    fn warnings(&self) -> &[Warning] {
+        &self.warnings
+    }
     fn dimension(&self) -> usize {
         self.dim
     }

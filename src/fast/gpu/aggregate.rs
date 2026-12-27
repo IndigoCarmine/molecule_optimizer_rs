@@ -919,14 +919,28 @@ mod tests {
         };
         let gpu = GpuMinimizer::new(&ctx);
         let mol = aggregate();
-        let b = MmffBuilder {
+        let mmff = MmffBuilder {
             ignore_interfrag_interactions: false,
             ..Default::default()
         };
+        blocks(&gpu, &mol, mmff);
+        let uff = UffBuilder {
+            ignore_interfrag_interactions: false,
+            ..Default::default()
+        };
+        blocks(&gpu, &mol, uff);
+        let q = (0..mol.num_atoms())
+            .map(|i| [0.31, -0.22, 0.08, -0.17][i % 4])
+            .collect();
+        blocks(&gpu, &mol, GaffBuilder::default().with_charges(q));
+    }
+
+    fn blocks(gpu: &GpuMinimizer, mol: &Molecule, b: impl ForceFieldBuilder + 'static) {
+        let ctx = &gpu.ctx;
         let ff = FastBuilder::new(b, FastOptions::exact())
-            .build_fast(&mol, &[])
+            .build_fast(mol, &[])
             .unwrap();
-        let a = Aggregate::new(&gpu, &ff, 1).unwrap();
+        let a = Aggregate::new(gpu, &ff, 1).unwrap();
         let x = mol.flat_coords();
         let opts = AggregateOptions {
             max_iters: 1,
@@ -936,11 +950,11 @@ mod tests {
         let mut start = Some(x.clone());
         d.run(&opts, false, &mut |_, _| start.take().map(|x| (x, 0.3, 0)));
         let len: usize = a.blocks.atoms.iter().map(|b| 9 * b.len() * b.len()).sum();
-        let back = util::readback(&ctx, "blocks", 4 * len);
+        let back = util::readback(ctx, "blocks", 4 * len);
         let mut enc = ctx.device().create_command_encoder(&Default::default());
         enc.copy_buffer_to_buffer(&d.blk, 0, &back, 0, 4 * len as u64);
         ctx.queue().submit([enc.finish()]);
-        util::map_blocking(&ctx, &back, 4 * len);
+        util::map_blocking(ctx, &back, 4 * len);
         let mut got = vec![0f32; len];
         util::read_mapped(&back, 0, &mut got);
         let mut at = 0;

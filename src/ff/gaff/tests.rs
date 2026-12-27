@@ -800,14 +800,27 @@ fn optimization_and_strict_mode() {
             assert!(d > 0.9 && d < 1.9, "{name}: bond length {d}");
         }
     }
+    // missing parameters: an error in strict mode only
     let si = mol3d(&[14, 6], &[(0, 1, 1)]);
-    let mut b = GaffBuilder::default();
-    assert!(b.build(&si, &[]).is_ok());
-    b.strict = true;
-    assert!(matches!(
-        b.build(&si, &[]),
-        Err(Error::MissingParameters(_))
-    ));
+    let water = mol3d(&[8], &[]);
+    let build = |m: &Molecule, variant, strict| {
+        let b = GaffBuilder {
+            strict,
+            ..GaffBuilder::new(variant)
+        };
+        b.build(m, &[]).map(|_| ())
+    };
+    assert!(build(&si, GaffVariant::Gaff, false).is_ok());
+    match build(&si, GaffVariant::Gaff, true) {
+        Err(Error::MissingParameters(e)) => assert!(e.contains("no atom type for Si"), "{e}"),
+        r => panic!("{r:?}"),
+    }
+    // water: only the file of GAFF 1.81 has its van der Waals parameters
+    assert!(build(&water, GaffVariant::Gaff, true).is_ok());
+    for v in [GaffVariant::Gaff211, GaffVariant::Gaff2] {
+        assert!(build(&water, v, false).is_ok());
+        assert!(build(&water, v, true).is_err());
+    }
     // implicit hydrogens are rejected
     let mut m = Molecule::new();
     m.add_atom(Atom::new(6), [0.0; 3]);

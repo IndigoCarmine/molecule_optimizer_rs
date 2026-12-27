@@ -169,8 +169,9 @@ fn add_trigonal_bipyramid_angles(
     if eq.len() < 3 {
         return Err(Error::ForceField("UFF: equatorial bond not found".into()));
     }
-    let center = params[aid]
-        .ok_or_else(|| Error::MissingParameters(format!("UFF: no parameters for atom {aid}")))?;
+    let Some(center) = params[aid] else {
+        return Ok(());
+    };
     let bo = |b: usize| bond_type_as_double(mol.bond(b).order);
     let mut add = |(bi, i): (usize, usize), (bj, j): (usize, usize), order: u32| -> Result<()> {
         if let (Some(pi), Some(pj)) = (params[i], params[j]) {

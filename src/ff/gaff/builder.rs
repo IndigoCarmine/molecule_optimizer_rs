@@ -11,6 +11,7 @@ use crate::error::{Error, Result};
 use crate::ff::assign::normalized;
 use crate::ff::uff::{BondStretchContrib, VdwContrib};
 use crate::ff::utils::BondDistances;
+use crate::ff::warning::{Collector, Warning};
 use crate::ff::{Contrib, TermList};
 
 /// Atom types and the parameter coverage of one molecule.
@@ -19,8 +20,9 @@ pub struct GaffAssignment {
     pub variant: GaffVariant,
     /// GAFF atom type per atom; empty = no type.
     pub types: Vec<String>,
-    /// Atoms without a GAFF type or without van der Waals parameters. They
-    /// are left out of every term.
+    /// Atoms without a GAFF type, which are left out of every term, or
+    /// without van der Waals parameters, which have no nonbonded
+    /// interactions.
     pub untyped: Vec<usize>,
     /// Bonds whose force constant comes from eq. (3) of the paper, with the
     /// bond length of the input structure as equilibrium length.
@@ -49,6 +51,26 @@ impl GaffAssignment {
             && self.missing_bonds.is_empty()
             && self.missing_angles.is_empty()
             && self.missing_torsions.is_empty()
+    }
+
+    /// What the force field leaves out, and the notes.
+    pub(crate) fn missing(&self, mol: &Molecule) -> Vec<Warning> {
+        let mut w = Collector::new(self.variant.name());
+        for &i in &self.untyped {
+            match &self.types[i][..] {
+                "" => w.atom_type(mol, i),
+                t => w.van_der_waals(i, t),
+            }
+        }
+        let ty = |i: usize| self.types[i].clone();
+        self.missing_bonds.iter().for_each(|t| w.term(t, ty));
+        self.missing_angles.iter().for_each(|t| w.term(t, ty));
+        self.missing_torsions.iter().for_each(|t| w.term(t, ty));
+        if self.untyped.iter().any(|&i| self.types[i] == "ow") {
+            w.note("only the parameters of GAFF 1.81 include water".into());
+        }
+        self.warnings.iter().for_each(|t| w.note(t.clone()));
+        w.finish()
     }
 }
 
@@ -367,17 +389,19 @@ pub(crate) fn build_contribs(
                 3 => (opts.scale14_vdw, opts.scale14_ele),
                 _ => (1.0, 1.0),
             };
-            if let (Some(vi), Some(vj)) = (terms.vdw[i], terms.vdw[j]) {
-                let well_depth = (vi.eps * vj.eps).sqrt() * s_vdw;
-                if well_depth != 0.0 {
-                    vdw.push(VdwContrib {
-                        idx1: i,
-                        idx2: j,
-                        xij: vi.r_star + vj.r_star,
-                        well_depth,
-                        thresh: f64::INFINITY,
-                    });
-                }
+            // a charge without van der Waals terms would pull others onto it
+            let (Some(vi), Some(vj)) = (terms.vdw[i], terms.vdw[j]) else {
+                continue;
+            };
+            let well_depth = (vi.eps * vj.eps).sqrt() * s_vdw;
+            if well_depth != 0.0 {
+                vdw.push(VdwContrib {
+                    idx1: i,
+                    idx2: j,
+                    xij: vi.r_star + vj.r_star,
+                    well_depth,
+                    thresh: f64::INFINITY,
+                });
             }
             if let Some(q) = q {
                 let qq = opts.coulomb_constant * q[i] * q[j] * s_ele / opts.dielectric_constant;

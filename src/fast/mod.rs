@@ -52,7 +52,7 @@ pub use exact::ExactNonbonded;
 
 use crate::core::Molecule;
 use crate::error::Result;
-use crate::ff::{Constraint, ContribForceField, ForceField, ForceFieldBuilder};
+use crate::ff::{Constraint, ContribForceField, ForceField, ForceFieldBuilder, Warning};
 use compile::{ConstraintTable, Segment, Template};
 use rayon::prelude::*;
 use std::any::Any;
@@ -245,6 +245,7 @@ pub struct FastForceField {
     /// Breakdown labels of the nonbonded parts (vdW, electrostatics).
     nb_labels: NbLabels,
     fixed: Vec<usize>,
+    warnings: Arc<[Warning]>,
     simd: bool,
     ws: WorkspacePool,
 }
@@ -275,6 +276,7 @@ struct Parts {
     nb: Nb,
     nb_labels: NbLabels,
     fixed: Vec<usize>,
+    warnings: Arc<[Warning]>,
     simd: bool,
 }
 
@@ -291,6 +293,7 @@ impl FastForceField {
             nb: p.nb,
             nb_labels: p.nb_labels,
             fixed: p.fixed,
+            warnings: p.warnings,
             simd: p.simd,
             ws,
         }
@@ -540,6 +543,9 @@ impl ForceField for FastForceField {
     fn fixed_points(&self) -> &[usize] {
         &self.fixed
     }
+    fn warnings(&self) -> &[Warning] {
+        &self.warnings
+    }
     fn on_accepted_step(&self, pos: &[f64]) {
         if let Some(nb) = self.nb.backend() {
             nb.on_accepted_step(pos);
@@ -732,6 +738,7 @@ impl<B: ForceFieldBuilder + 'static> FastBuilder<B> {
                 nb,
                 nb_labels,
                 fixed,
+                warnings: t.warnings.clone(),
                 simd,
             }));
         }
@@ -753,6 +760,7 @@ impl<B: ForceFieldBuilder + 'static> FastBuilder<B> {
             }
         };
         let fixed = ff.fixed_points().to_vec();
+        let warnings = ff.warnings().into();
         let opaque_src = if c.opaque.is_empty() {
             None
         } else {
@@ -768,6 +776,7 @@ impl<B: ForceFieldBuilder + 'static> FastBuilder<B> {
             nb,
             nb_labels,
             fixed,
+            warnings,
             simd,
         }))
     }

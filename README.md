@@ -44,6 +44,21 @@ Random molecules: `tools/rdkit_fuzz` generates random SMILES, embeds them with R
 
 Ring order follows RDKit 2026.09.3, which sorts the rings by size and then by atom indices (rdkit/rdkit#9839); MMFF aromaticity and 2D depiction depend on that order. The rings of a fused system are taken in that order too (`findFusedRingSystems`), which decides the layout of bridged systems and the canonical Kekulé structure. The distance bounds and the embedding checks also follow 2026.09.3, which changed the 1-4 distances (rdkit/rdkit#9720, #9730, #9734), the hydrogen-bond lower bounds of atom 0 (#9870), the center-in-volume test (#9801) and the gradient of the 6-fold ETKDG torsion term (#9699). On x86-64 Linux, ETKDGv3 embeddings of random molecules equal RDKit's bit for bit (except with non-tetrahedral stereo centers, which are not ported). The ring, depiction, bounds, embedding and conformer-search references were generated with RDKit 2026.09.3; the other references with 2026.09.1.
 
+## Missing parameters
+
+If a force field has no type or no parameters for a part of the molecule, the calculation goes on without these terms and says so, in the same form for UFF, MMFF and GAFF:
+
+```rust
+let r = calc::optimize::optimize(&mol, &builder, &opts)?;
+for w in &r.warnings { println!("{w}"); }
+// MMFF94: no atom type for Xe (atoms 6); left out of all terms
+```
+
+- Every result of `calc` has `warnings`; `ForceField::warnings()` and `assign()` give the same list. Each `Warning` has the force field, the kind, the types and all atoms concerned. The library prints nothing itself.
+- Check the list before you use an energy: it lacks the terms named there. Atoms that are in no term do not move and do not repel others.
+- An atom without a type or without van der Waals parameters has no charge interactions either, since a bare charge pulls other atoms onto it.
+- RDKit builds no MMFF force field for such molecules, and leaves the terms out silently for UFF.
+
 ## GAFF
 
 `ff::gaff` implements the general Amber force field from the original paper (J. Wang, R. M. Wolf, J. W. Caldwell, P. A. Kollman, D. A. Case, *J. Comput. Chem.* **25**, 1157 (2004)) and the public-domain parameter files in `src/data/gaff/`; it is not a port of another implementation and has no reference data from one.
@@ -60,6 +75,8 @@ let ff = builder.build(&mol, &[])?;
 - Atom types follow Table 1 and Fig. 1 of the paper; the types added later (`cz`, `ns`, `n7`, `c5`, ...) follow the descriptions in the parameter files and are used when the selected file has them.
 - Partial charges are supplied by the caller (the paper uses RESP or AM1-BCC charges; `mopac::am1_bcc_charges` computes the latter). Without charges there is no electrostatic term and `assign` reports a warning.
 - Bond and angle parameters missing from the table are estimated with the empirical rules of the paper (eqs. 3-6); torsions fall back to the entry of the equivalent paired types or of the basic types. `GaffAssignment` lists every such term.
+- Water needs GAFF 1.81: the GAFF2 files have no van der Waals parameters for it.
+- `strict: true` turns missing parameters into an error (see below).
 - 1-4 interactions are scaled by 1/2 (van der Waals) and 1/1.2 (electrostatics); there is no cutoff. `FastBuilder` works in exact mode; the approximate non-bonded mode and soft-core potentials do not support GAFF yet. `GpuMinimizer` does (see [GPU](#gpu-optional)).
 
 ## AM1 (MOPAC)
@@ -147,9 +164,9 @@ GAFF2 with charges:
 
 | Structures | Average atoms | CPU | GPU | |
 |---|---|---|---|---|
-| 3,160 | 16 | 100 ms | 15 ms | 6.9x |
-| 4,000 | 39 | 1027 ms | 190 ms | 5.4x |
-| 960 | 67 | 990 ms | 301 ms | 3.3x |
+| 3,160 | 16 | 89 ms | 13 ms | 6.7x |
+| 4,000 | 39 | 845 ms | 190 ms | 4.5x |
+| 960 | 67 | 828 ms | 260 ms | 3.2x |
 
 The GPU works in `f32` and takes another path than the CPU minimizers: some structures end in another minimum, higher or lower (4 to 8 % in tests on the benchmark molecules, more for large flexible ones). For RDKit's result, use the CPU. Constraints, fixed atoms and custom terms are not supported by `GpuMinimizer`.
 
@@ -181,6 +198,8 @@ A droplet has very many minima, and each method ends in another one. A single fa
 | 667 water | -7813.3 ± 3.3 | -7813.4 ± 2.1 | -7821.5 ± 2.1 |
 | 167 benzene | 1628.7 ± 1.2 | 1624.5 ± 0.7 | 1622.7 ± 0.6 |
 | 61 ibuprofen | 638.8 ± 2.6 | 646.3 ± 2.8 | 637.3 ± 2.3 |
+
+The other force fields take about as long on the GPU: 0.08 to 0.13 s with UFF (0.24 s for water, whose UFF has no charges and many soft contacts), 0.08 to 0.15 s with GAFF and GAFF2 with charges. Water needs GAFF 1.81 (see [GAFF](#gaff)).
 
 UFF, MMFF and GAFF without constraints or custom terms are supported. The CPU takes over above 30,000 atoms and for systems with more than 65,000 different kinds of atom pairs, such as a large molecule in which every atom has its own charge.
 

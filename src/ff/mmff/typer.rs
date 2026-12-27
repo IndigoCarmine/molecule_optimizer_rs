@@ -373,7 +373,8 @@ impl MmffMolProperties {
     /// Assigns MMFF atom types and charges. The molecule must have been
     /// sanitized (as done by the readers) and should have explicit
     /// hydrogens. If an atom cannot be typed, the result is not valid (see
-    /// [`MmffMolProperties::is_valid`]) and charges are left at zero.
+    /// [`MmffMolProperties::is_valid`]); the atom then has no charge, does
+    /// not change those of its neighbors, and has no parameters.
     pub fn new(mol: &Molecule, variant: MmffVariant) -> Result<Self> {
         if mol.num_atoms() == 0 {
             return Err(Error::ForceField("empty molecule".into()));
@@ -400,9 +401,7 @@ impl MmffMolProperties {
                 p.set_hydrogen_type(i);
             }
         }
-        if p.valid {
-            p.compute_charges();
-        }
+        p.compute_charges();
         Ok(p)
     }
 
@@ -428,6 +427,11 @@ impl MmffMolProperties {
     /// The molecule as used for typing (kekulized, MMFF aromaticity).
     pub fn typing_molecule(&self) -> &Molecule {
         &self.tm.mol
+    }
+
+    /// `true` if all these atoms have a type.
+    pub(crate) fn typed(&self, atoms: &[usize]) -> bool {
+        atoms.iter().all(|&i| self.atom_types[i] != 0)
     }
 
     #[inline]
@@ -1482,6 +1486,9 @@ impl MmffMolProperties {
         let mut pchg = vec![0.0f64; n];
         for idx in 0..n {
             let atom_type = self.atom_types[idx];
+            if atom_type == 0 {
+                continue;
+            }
             let mut q0 = fchg[idx];
             let m = p.prop.get(atom_type).expect("prop").crd as f64;
             let v = p.pbci.get(atom_type).expect("pbci").fcadj;
@@ -1505,6 +1512,9 @@ impl MmffMolProperties {
             }
             for nb in tm.nbrs(idx) {
                 let nbr_type = self.atom_types[nb];
+                if nbr_type == 0 {
+                    continue;
+                }
                 let bond_type = self.bond_type(idx, nb);
                 let (sign, bci) = p.chg.get(bond_type, atom_type, nbr_type);
                 sum_partial += match bci {
@@ -1615,7 +1625,7 @@ impl MmffMolProperties {
 
     /// RDKit `getMMFFBondStretchParams`: `(bondType, params)`.
     pub fn bond_stretch_params(&self, a: usize, b: usize) -> Option<(u8, MmffBond)> {
-        if !self.valid || self.tm.mol.bond_between(a, b).is_none() {
+        if !self.typed(&[a, b]) || self.tm.mol.bond_between(a, b).is_none() {
             return None;
         }
         let bt = self.bond_type(a, b);
@@ -1711,7 +1721,10 @@ impl MmffMolProperties {
     /// RDKit `getMMFFAngleBendParams`: `(angleType, params)`.
     pub fn angle_bend_params(&self, i1: usize, i2: usize, i3: usize) -> Option<(u8, MmffAngle)> {
         let mol = &self.tm.mol;
-        if !self.valid || mol.bond_between(i1, i2).is_none() || mol.bond_between(i2, i3).is_none() {
+        if !self.typed(&[i1, i2, i3])
+            || mol.bond_between(i1, i2).is_none()
+            || mol.bond_between(i2, i3).is_none()
+        {
             return None;
         }
         let p = self.params;
@@ -1742,7 +1755,7 @@ impl MmffMolProperties {
         i2: usize,
         i3: usize,
     ) -> Option<(u8, MmffStbn, [MmffBond; 2], MmffAngle)> {
-        if !self.valid {
+        if !self.typed(&[i1, i2, i3]) {
             return None;
         }
         let p = self.params;
@@ -1933,7 +1946,7 @@ impl MmffMolProperties {
         i4: usize,
     ) -> Result<Option<(u8, MmffTor)>> {
         let mol = &self.tm.mol;
-        if !self.valid
+        if !self.typed(&[i1, i2, i3, i4])
             || mol.bond_between(i1, i2).is_none()
             || mol.bond_between(i2, i3).is_none()
             || mol.bond_between(i3, i4).is_none()
@@ -1966,7 +1979,7 @@ impl MmffMolProperties {
     /// RDKit `getMMFFOopBendParams`.
     pub fn oop_bend_params(&self, i1: usize, i2: usize, i3: usize, i4: usize) -> Option<MmffOop> {
         let mol = &self.tm.mol;
-        if !self.valid
+        if !self.typed(&[i1, i2, i3, i4])
             || mol.bond_between(i1, i2).is_none()
             || mol.bond_between(i2, i3).is_none()
             || mol.bond_between(i2, i4).is_none()
@@ -1985,7 +1998,7 @@ impl MmffMolProperties {
 
     /// RDKit `getMMFFVdWParams`.
     pub fn vdw_params(&self, i: usize, j: usize) -> Option<MmffVdwRijstarEps> {
-        if !self.valid {
+        if !self.typed(&[i, j]) {
             return None;
         }
         let tab = &self.params.vdw;

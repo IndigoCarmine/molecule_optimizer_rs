@@ -3,7 +3,7 @@
 use super::{Frame, SharedBuilder, to_flat, to_points};
 use crate::core::Molecule;
 use crate::error::Result;
-use crate::ff::{Constraint, ForceField, ForceFieldBuilder};
+use crate::ff::{Constraint, ForceField, ForceFieldBuilder, Warning};
 use crate::optim::{self, MinimizeOptions, MinimizeStatus, Observer};
 use crate::tasks::{CtxObserver, Engine, JobContext, JobHandle};
 use rayon::prelude::*;
@@ -27,6 +27,8 @@ pub struct OptimizeResult {
     pub status: MinimizeStatus,
     pub iterations: usize,
     pub grad_rms: f64,
+    /// Atoms and terms the force field left out ([`crate::ff::warning`]).
+    pub warnings: Vec<Warning>,
 }
 
 /// State of a running optimization.
@@ -69,6 +71,7 @@ pub fn optimize_coords(
         status: r.status,
         iterations: r.iterations,
         grad_rms: r.grad_rms,
+        warnings: ff.warnings().to_vec(),
     })
 }
 

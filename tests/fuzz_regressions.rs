@@ -5,12 +5,11 @@
 //!   size, then by atoms (rdkit/rdkit#9839), and the energy only matches
 //!   with that order (a bridged naphthalene).
 //! * A type-5 torsion whose fallback type has no parameters made the
-//!   torsion lookup index past the equivalence levels; it is now reported as
-//!   missing parameters.
+//!   torsion lookup index past the equivalence levels; it is now left out with
+//!   a warning.
 
-use molecule_optimizer_rs::Error;
-use molecule_optimizer_rs::ff::ForceFieldBuilder;
 use molecule_optimizer_rs::ff::mmff::MmffBuilder;
+use molecule_optimizer_rs::ff::{ForceFieldBuilder, WarningKind};
 use molecule_optimizer_rs::io::molfile::read_sdf_lenient;
 
 #[test]
@@ -39,11 +38,16 @@ fn mmff_fuzz_regressions() {
                     m.name
                 );
             }
-            "missing_torsion" => match res {
-                Err(Error::MissingParameters(msg)) => assert!(msg.contains("torsion"), "{msg}"),
-                Err(e) => panic!("{}: unexpected error {e}", m.name),
-                Ok(_) => panic!("{}: expected missing torsion parameters", m.name),
-            },
+            // RDKit fails; the torsion is left out here
+            "missing_torsion" => {
+                let ff = res.unwrap_or_else(|e| panic!("{}: {e}", m.name));
+                assert!(
+                    ff.warnings().iter().any(|w| w.kind == WarningKind::Torsion),
+                    "{}: {:?}",
+                    m.name,
+                    ff.warnings()
+                );
+            }
             other => panic!("unknown EXPECT {other}"),
         }
     }

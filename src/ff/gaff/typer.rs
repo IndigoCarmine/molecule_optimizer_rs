@@ -658,13 +658,5 @@ pub(crate) fn assign_types(mol: &Molecule, params: &GaffParams) -> Result<Typing
             types[i], types[j]
         ));
     }
-    for (i, t) in types.iter().enumerate() {
-        if t.is_empty() {
-            warnings.push(format!(
-                "atom {i} ({}) has no GAFF atom type",
-                mol.atom(i).symbol()
-            ));
-        }
-    }
     Ok(Typing { types, warnings })
 }

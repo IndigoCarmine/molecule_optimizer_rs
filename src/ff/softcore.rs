@@ -724,6 +724,7 @@ impl SoftCoreInner for UffBuilder {
         let (_, params, _) = atom_typer::atom_types_and_params(mol);
         let mut intra =
             super::uff::builder::construct_force_field(mol, &params, self.vdw_thresh, true)?;
+        intra.add_warnings(super::uff::missing(mol, &params));
         intra.add_constraints(&mol.coords, constraints);
         let n = mol.num_atoms();
         let frag = fragment_index(n, &fragments);

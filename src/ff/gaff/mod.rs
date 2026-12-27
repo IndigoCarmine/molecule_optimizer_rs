@@ -84,8 +84,10 @@ pub struct GaffBuilder {
     pub coulomb_constant: f64,
     /// Skip non-bonded terms between different fragments (default `false`).
     pub ignore_interfrag_interactions: bool,
-    /// Fail if an atom has no type or a bond, angle or torsion has no
-    /// parameters, instead of leaving the term out (default `false`).
+    /// Fail if an atom has no type or no van der Waals parameters, or a
+    /// bond, angle or torsion has no parameters (default `true`). `false`
+    /// leaves such terms out. Atoms that then have a charge but no van der
+    /// Waals term can collapse onto others.
     pub strict: bool,
 }
 
@@ -105,7 +107,7 @@ impl GaffBuilder {
             scale14_ele: 1.0 / 1.2,
             coulomb_constant: COULOMB_CONSTANT,
             ignore_interfrag_interactions: false,
-            strict: false,
+            strict: true,
         }
     }
 
@@ -151,12 +153,9 @@ impl ForceFieldBuilder for GaffBuilder {
         let (a, terms) = builder::parameterize(mol, self.variant)?;
         if self.strict && !a.is_complete() {
             return Err(Error::MissingParameters(format!(
-                "{}: {} untyped atoms, {} bonds, {} angles and {} torsions without parameters",
+                "{}: {}",
                 self.name(),
-                a.untyped.len(),
-                a.missing_bonds.len(),
-                a.missing_angles.len(),
-                a.missing_torsions.len()
+                a.describe_missing(mol)
             )));
         }
         let mut ff = ContribForceField::new(mol.num_atoms(), 3);

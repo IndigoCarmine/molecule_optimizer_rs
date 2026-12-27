@@ -50,6 +50,55 @@ impl GaffAssignment {
             && self.missing_angles.is_empty()
             && self.missing_torsions.is_empty()
     }
+
+    /// What is missing, for an error message: the first few of every kind.
+    pub(crate) fn describe_missing(&self, mol: &Molecule) -> String {
+        fn list<T>(what: &str, all: &[T], show: impl Fn(&T) -> String) -> Option<String> {
+            const MAX: usize = 5;
+            let first: Vec<String> = all.iter().take(MAX).map(show).collect();
+            let more = match all.len().saturating_sub(MAX) {
+                0 => String::new(),
+                n => format!(" and {n} more"),
+            };
+            (!all.is_empty()).then(|| format!("{what} {}{more}", first.join(", ")))
+        }
+        let ty = |i: usize| match &self.types[i][..] {
+            "" => "?",
+            t => t,
+        };
+        let term = |v: &[usize]| {
+            let ids: Vec<String> = v.iter().map(|i| i.to_string()).collect();
+            let types: Vec<&str> = v.iter().map(|&i| ty(i)).collect();
+            format!("{} ({})", ids.join("-"), types.join("-"))
+        };
+        let (no_type, no_vdw): (Vec<usize>, Vec<usize>) = self
+            .untyped
+            .iter()
+            .partition(|&&i| self.types[i].is_empty());
+        let element = |&i: &usize| format!("{i} (Z = {})", mol.atom(i).atomic_num);
+        let mut out: Vec<String> = [
+            list("no atom type for atoms", &no_type, element),
+            list("no van der Waals parameters for atoms", &no_vdw, |&i| {
+                format!("{i} ({})", ty(i))
+            }),
+            list("no parameters for bonds", &self.missing_bonds, |b| term(b)),
+            list("no parameters for angles", &self.missing_angles, |a| {
+                term(a)
+            }),
+            list("no parameters for torsions", &self.missing_torsions, |t| {
+                term(t)
+            }),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if no_vdw.iter().any(|&i| ty(i) == "ow") {
+            out.push(
+                "the GAFF2 files have no van der Waals parameters for water, GAFF 1.81 does".into(),
+            );
+        }
+        out.join("; ")
+    }
 }
 
 /// Parameters of every term of one molecule.

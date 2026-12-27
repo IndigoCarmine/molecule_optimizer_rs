@@ -60,6 +60,7 @@ let ff = builder.build(&mol, &[])?;
 - Atom types follow Table 1 and Fig. 1 of the paper; the types added later (`cz`, `ns`, `n7`, `c5`, ...) follow the descriptions in the parameter files and are used when the selected file has them.
 - Partial charges are supplied by the caller (the paper uses RESP or AM1-BCC charges; `mopac::am1_bcc_charges` computes the latter). Without charges there is no electrostatic term and `assign` reports a warning.
 - Bond and angle parameters missing from the table are estimated with the empirical rules of the paper (eqs. 3-6); torsions fall back to the entry of the equivalent paired types or of the basic types. `GaffAssignment` lists every such term.
+- If an atom has no type or no van der Waals parameters, or a term has no parameters even so, `build` fails and names them; `strict: false` leaves these terms out. Water needs GAFF 1.81: the GAFF2 files have no van der Waals parameters for it.
 - 1-4 interactions are scaled by 1/2 (van der Waals) and 1/1.2 (electrostatics); there is no cutoff. `FastBuilder` works in exact mode; the approximate non-bonded mode and soft-core potentials do not support GAFF yet. `GpuMinimizer` does (see [GPU](#gpu-optional)).
 
 ## AM1 (MOPAC)
@@ -182,7 +183,7 @@ A droplet has very many minima, and each method ends in another one. A single fa
 | 167 benzene | 1628.7 ± 1.2 | 1624.5 ± 0.7 | 1622.7 ± 0.6 |
 | 61 ibuprofen | 638.8 ± 2.6 | 646.3 ± 2.8 | 637.3 ± 2.3 |
 
-The other force fields take about as long on the GPU: 0.08 to 0.13 s with UFF (0.24 s for water, whose UFF has no charges and many soft contacts), 0.08 to 0.15 s with GAFF and GAFF2 with charges. Water needs GAFF 1.81 here: the GAFF2 files have no complete water parameters, and molecules without van der Waals terms collapse onto each other with any minimizer (check `GaffAssignment::is_complete`).
+The other force fields take about as long on the GPU: 0.08 to 0.13 s with UFF (0.24 s for water, whose UFF has no charges and many soft contacts), 0.08 to 0.15 s with GAFF and GAFF2 with charges. Water needs GAFF 1.81 (see [GAFF](#gaff)).
 
 UFF, MMFF and GAFF without constraints or custom terms are supported. The CPU takes over above 30,000 atoms and for systems with more than 65,000 different kinds of atom pairs, such as a large molecule in which every atom has its own charge.
 

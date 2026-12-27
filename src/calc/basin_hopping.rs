@@ -1011,8 +1011,7 @@ fn search(
 /// Basin hopping on the CPU, one chain per thread of the current rayon pool.
 ///
 /// For complexes the force field must include the interactions between
-/// fragments, which MMFF and UFF leave out by default
-/// (`ignore_interfrag_interactions: false`). The result does not depend on
+/// fragments (the default). The result does not depend on
 /// the number of threads. Molecules without a movable part are an error.
 ///
 /// ```no_run

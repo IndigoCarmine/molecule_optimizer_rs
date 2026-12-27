@@ -76,7 +76,8 @@ impl DielectricModel {
 }
 
 /// Builder for MMFF94 / MMFF94s force fields. Defaults match RDKit's
-/// `MMFFGetMoleculeForceField` / `MMFFOptimizeMolecule`.
+/// `MMFFGetMoleculeForceField` / `MMFFOptimizeMolecule`, except that
+/// molecules interact (see [`Self::ignore_interfrag_interactions`]).
 ///
 /// Atoms without an MMFF type, for which RDKit builds no force field at all,
 /// are left out of all terms, and [`crate::ff::ForceField::warnings`] lists
@@ -90,7 +91,8 @@ pub struct MmffBuilder {
     /// Non-bonded pairs farther apart than this (Å, in the input
     /// coordinates) are not included (default 100.0).
     pub nonbonded_thresh: f64,
-    /// Skip non-bonded terms between different fragments (default `true`).
+    /// Skip non-bonded terms between different fragments (default `false`:
+    /// molecules interact; RDKit's default is `true`).
     pub ignore_interfrag_interactions: bool,
 }
 
@@ -101,7 +103,7 @@ impl Default for MmffBuilder {
             dielectric_model: DielectricModel::Constant,
             dielectric_constant: 1.0,
             nonbonded_thresh: 100.0,
-            ignore_interfrag_interactions: true,
+            ignore_interfrag_interactions: false,
         }
     }
 }

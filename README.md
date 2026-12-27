@@ -38,6 +38,12 @@ Much of this crate is a Rust port of code from two open-source projects. It is a
 
 The test suite compares against data generated with RDKit (`tools/gen_*.py`): atom types, partial charges, energies and per-term energies, gradients, ETKDG embeddings, ring perception, SMARTS matching, minimized structures and 2D depictions. On the benchmark set (`benches/data/set`, 110 molecules), energies at the initial and at RDKit-optimized structures match RDKit to better than 1e-9 relative, and minimizations from the same start agree within 3e-7 kcal/mol and 1.2e-4 Å heavy-atom RMSD.
 
+One default differs: in a file with several molecules (or ions), these interact with each other, while RDKit leaves out the van der Waals and electrostatic terms between them unless told otherwise. For RDKit's default, with MMFF or UFF:
+
+```rust
+let mmff = MmffBuilder { ignore_interfrag_interactions: true, ..Default::default() };   // RDKit: ignoreInterfragInteractions=True
+```
+
 Random molecules: `tools/rdkit_fuzz` generates random SMILES, embeds them with RDKit (ETKDGv3) and minimizes each with RDKit and with this crate (`examples/rdkit_compare.rs`) in a loop, recording every molecule whose energies or convergence differ (`cd tools/rdkit_fuzz && uv run fuzz.py`, see the script's docstring for options and output files).
 
 2D depictions are compared coordinate by coordinate (1e-6 Å). Where a layout step has a geometric tie, such as equal gaps around an atom, the choice comes down to the last bit of the platform math library's `sin`/`cos`/`acos`/`atan2`, as it does in RDKit itself, so a small fraction of molecules get a different but equally valid layout on another platform; on x86-64 Linux all 1462 test depictions match the reference (RDKit 2026.09.3 on Linux).
@@ -178,8 +184,7 @@ In an aggregate stiff bonds and soft contacts between molecules meet, and plain 
 ```rust
 use molecule_optimizer_rs::fast::aggregate::AggregateOptions;
 
-let mmff = MmffBuilder { ignore_interfrag_interactions: false, ..Default::default() };
-let ff = FastBuilder::new(mmff, FastOptions::exact()).build_fast(&droplet, &[])?;
+let ff = FastBuilder::new(MmffBuilder::default(), FastOptions::exact()).build_fast(&droplet, &[])?;
 let mut pos = droplet.flat_coords();
 let r = gpu.minimize_aggregate(&ff, &mut pos, &AggregateOptions::default())?;
 ```
@@ -217,7 +222,6 @@ let r = basin_hopping_gpu(&mol, &builder, &opts, &gpu)?;   // or basin_hopping(&
 println!("{:?}", r.global_minimum().map(|m| m.energy));
 ```
 
-- For complexes, set `ignore_interfrag_interactions: false` in the MMFF or UFF builder, otherwise the molecules do not see each other.
 - The CPU version takes any force field, AM1 included; the GPU version UFF, MMFF and GAFF.
 - On the GPU a chain does everything (minimization, tests, next move) without the CPU, so no chain waits for another. The minima are finished on the CPU in `f64`.
 - The temperature steers the search; the minima are not a Boltzmann ensemble.

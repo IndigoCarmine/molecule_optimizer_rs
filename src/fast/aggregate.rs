@@ -371,9 +371,8 @@ pub(crate) fn largest(g: &[f64]) -> f64 {
 /// Minimizes a large aggregate on the CPU (`pos`: flat coordinates, changed
 /// in place) with preconditioned L-BFGS; see the [module docs](self).
 ///
-/// For UFF, MMFF and GAFF force fields in exact mode. MMFF and UFF leave out
-/// the interactions between molecules unless the builder says
-/// `ignore_interfrag_interactions: false`.
+/// For UFF, MMFF and GAFF force fields in exact mode, which must
+/// include the interactions between molecules (the default).
 pub fn minimize_aggregate(
     ff: &FastForceField,
     pos: &mut [f64],

@@ -970,7 +970,12 @@ fn works_with_mmff_and_optimizer() {
         .per_atom(&["eps"], AtomParams::Uniform(vec![0.2]))
         .combining("eps = sqrt(eps1*eps2); r0 = 4; w = 1.5")
         .groups(InteractionGroups::InterFragment);
-    let b = WithCustomTerms::new(crate::ff::mmff::MmffBuilder::default())
+    // the molecules interact through the custom term only
+    let mmff = crate::ff::mmff::MmffBuilder {
+        ignore_interfrag_interactions: true,
+        ..Default::default()
+    };
+    let b = WithCustomTerms::new(mmff)
         .with_global("k", 10.0)
         .with_global("R", 6.0)
         .with(wall)

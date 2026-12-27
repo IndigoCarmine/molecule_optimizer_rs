@@ -118,11 +118,12 @@ let res = calc::optimize::optimize(&mol, &builder, &OptimizeOptions::default())?
 
 ## GPU (optional)
 
-With the `gpu` feature three calculations run on the GPU through wgpu (no CUDA needed). Everything else, including AM1, ETKDG and the default minimizers, runs on the CPU.
+With the `gpu` feature these calculations run on the GPU through wgpu (no CUDA needed). Everything else, including AM1, ETKDG and the default minimizers, runs on the CPU.
 
 - **Many small molecules**: `fast::gpu::GpuMinimizer` minimizes a batch of structures (conformers, libraries) with UFF, MMFF or GAFF, all pairs included. Energies, gradients and the BFGS steps stay on the GPU.
 - **Basin hopping**: `calc::basin_hopping_gpu` runs whole Monte Carlo chains, see [below](#basin-hopping).
-- **Large systems**: `FastOptions::approximate().gpu(ctx)` evaluates the nonbonded terms on the GPU while the CPU does the bonded ones.
+- **One large aggregate** (droplets, clusters, complexes of hundreds to thousands of atoms): `GpuMinimizer::minimize_aggregate`, all pairs without a cutoff, see [below](#large-aggregates).
+- **Large periodic or approximate systems**: `FastOptions::approximate().gpu(ctx)` evaluates the nonbonded terms on the GPU while the CPU does the bonded ones.
 
 ```rust
 use molecule_optimizer_rs::fast::{FastBuilder, FastOptions, gpu::{GpuContext, GpuMinimizer}};
@@ -151,6 +152,37 @@ GAFF2 with charges:
 | 960 | 67 | 990 ms | 301 ms | 3.3x |
 
 The GPU works in `f32` and takes another path than the CPU minimizers: some structures end in another minimum, higher or lower (4 to 8 % in tests on the benchmark molecules, more for large flexible ones). For RDKit's result, use the CPU. Constraints, fixed atoms and custom terms are not supported by `GpuMinimizer`.
+
+### Large aggregates
+
+In an aggregate stiff bonds and soft contacts between molecules meet, and plain L-BFGS needs thousands of steps. `minimize_aggregate` starts L-BFGS from an approximate inverse Hessian with one block per molecule. It exists for the CPU (`fast::aggregate::minimize_aggregate`, no feature needed) and the GPU:
+
+```rust
+use molecule_optimizer_rs::fast::aggregate::AggregateOptions;
+
+let mmff = MmffBuilder { ignore_interfrag_interactions: false, ..Default::default() };
+let ff = FastBuilder::new(mmff, FastOptions::exact()).build_fast(&droplet, &[])?;
+let mut pos = droplet.flat_coords();
+let r = gpu.minimize_aggregate(&ff, &mut pos, &AggregateOptions::default())?;
+```
+
+The energy is the exact one (all pairs). Between the exact evaluations, one in 20 steps, the GPU keeps the forces between distant molecules fixed; a descent ends only where the gradient over all pairs is small. Convergence (no gradient component above 0.01 kcal/mol/Å) and the final energy are checked on the CPU in `f64`. Mean times for one minimization of a random droplet with MMFF (RTX 5070 Ti, 24 CPU threads):
+
+| System | Atoms | `minimize_with` (L-BFGS, CPU) | Aggregate, CPU | Aggregate, GPU |
+|---|---|---|---|---|
+| 667 water | 2001 | 2.6 s | 2.2 s | 0.10 s |
+| 167 benzene | 2004 | 10.5 s | 2.2 s | 0.09 s |
+| 61 ibuprofen | 2013 | 24 s | 2.6 s | 0.15 s |
+
+A droplet has very many minima, and each method ends in another one. A single fast descent ended slightly higher than plain L-BFGS for ibuprofen, so by default two descents are made and the lower minimum is kept (on the GPU side by side; `attempts: 1` takes about 0.7 of the time there and half on the CPU). Mean energies (kcal/mol, with standard errors) over many random starts:
+
+| System | `minimize_with` | GPU, one descent | GPU, best of two (default) |
+|---|---|---|---|
+| 667 water | -7813.3 ± 3.3 | -7813.4 ± 2.1 | -7821.5 ± 2.1 |
+| 167 benzene | 1628.7 ± 1.2 | 1624.5 ± 0.7 | 1622.7 ± 0.6 |
+| 61 ibuprofen | 638.8 ± 2.6 | 646.3 ± 2.8 | 637.3 ± 2.3 |
+
+UFF, MMFF and GAFF without constraints or custom terms are supported. The CPU takes over above 30,000 atoms and for systems with more than 65,000 different kinds of atom pairs, such as a large molecule in which every atom has its own charge.
 
 ## Basin hopping
 
@@ -182,7 +214,9 @@ Steps per second with MMFF94, RTX 5070 Ti (1000 chains) against 24 CPU threads (
 | 4 benzene | 48 | 2,000 | 7,700 | 3.9x |
 | imatinib | 68 | 800 | 3,300 | 4.2x |
 
-The GPU needs a few hundred chains: with 24 chains it is slower than the CPU (ibuprofen). For molecules with few conformers, such as ibuprofen, a plain `conformer_search` finds the lowest one faster than basin hopping on the CPU, and about as fast as on the GPU. Basin hopping pays off for flexible molecules and for complexes: in 3 s it found minima of imatinib (0.1 kcal/mol), pentadecane (0.9) and ritonavir (2 to 6) below those of `conformer_search`.
+From 300 atoms on `basin_hopping_gpu` runs eight chains at a time with the method of `minimize_aggregate`, and few chains are fine: 24 chains with one move each take 0.6 s for 667 water molecules (CPU: 14 s).
+
+Below that the GPU needs a few hundred chains: with 24 chains it is slower than the CPU (ibuprofen). For molecules with few conformers, such as ibuprofen, a plain `conformer_search` finds the lowest one faster than basin hopping on the CPU, and about as fast as on the GPU. Basin hopping pays off for flexible molecules and for complexes: in 3 s it found minima of imatinib (0.1 kcal/mol), pentadecane (0.9) and ritonavir (2 to 6) below those of `conformer_search`.
 
 ## Usage
 

@@ -33,6 +33,7 @@
 //! # Ok(()) }
 //! ```
 
+pub mod aggregate;
 pub mod approx;
 #[cfg(target_arch = "x86_64")]
 pub mod avx;
@@ -42,6 +43,7 @@ pub mod compile;
 pub mod exact;
 #[cfg(feature = "gpu")]
 pub mod gpu;
+mod source;
 pub mod workspace;
 
 pub use backend::{NonbondedBackend, NonbondedEnergy};
@@ -315,7 +317,6 @@ impl FastForceField {
     /// Contribs evaluated through their own code, if apart from them the
     /// force field consists of bonded tables and exact pairs only (no
     /// constraints or fixed atoms).
-    #[cfg(feature = "gpu")]
     pub(crate) fn exact_opaque(&self) -> Option<Vec<&dyn crate::ff::Contrib>> {
         if matches!(self.nb, Nb::Other(_)) || !self.constraints.is_empty() || !self.fixed.is_empty()
         {

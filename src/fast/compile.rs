@@ -21,7 +21,7 @@ use crate::ff::constraints::{
 use crate::ff::gaff::CoulombContrib;
 use crate::ff::mmff::{self, MmffBuilder, MmffMolProperties};
 use crate::ff::uff::{self, UffBuilder};
-use crate::ff::{Contrib, ContribForceField, TermList};
+use crate::ff::{Contrib, ContribForceField, ForceField, TermList, Warning};
 use std::any::Any;
 use std::sync::Arc;
 
@@ -311,6 +311,8 @@ pub struct Template {
     pub after: Vec<Segment>,
     pub nb: Arc<NbTemplate>,
     pub mmff: bool,
+    /// What the force field leaves out.
+    pub warnings: Arc<[Warning]>,
 }
 
 fn check_coords(mol: &Molecule) -> Result<()> {
@@ -382,6 +384,7 @@ pub(crate) fn make_template_with_nb(
             after,
             nb: Arc::new(nb),
             mmff: false,
+            warnings: uff::missing(mol, &params).into(),
         };
         return Ok(Some((t, approx)));
     }
@@ -409,6 +412,7 @@ pub(crate) fn make_template_with_nb(
             after: Vec::new(),
             nb: Arc::new(nb),
             mmff: true,
+            warnings: ff.warnings().into(),
         };
         return Ok(Some((t, approx)));
     }

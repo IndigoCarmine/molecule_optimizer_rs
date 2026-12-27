@@ -6,7 +6,7 @@ use super::{Frame, SharedBuilder, to_flat, to_points};
 use crate::core::geometry::{V3, kabsch_rmsd};
 use crate::core::{BondOrder, Molecule};
 use crate::error::{Error, Result};
-use crate::ff::ForceFieldBuilder;
+use crate::ff::{ForceField, ForceFieldBuilder, Warning};
 use crate::optim::{self, MinimizeOptions, MinimizeStatus, Observer};
 use crate::tasks::{CtxObserver, Engine, JobContext, JobHandle};
 use rand::{Rng, SeedableRng};
@@ -191,6 +191,8 @@ pub struct ConformerSearchResult {
     pub all: Vec<Conformer>,
     pub failed: usize,
     pub cancelled: bool,
+    /// Atoms and terms the force field left out ([`crate::ff::warning`]).
+    pub warnings: Vec<Warning>,
 }
 
 impl ConformerSearchResult {
@@ -411,6 +413,7 @@ fn search(
         all,
         failed,
         cancelled,
+        warnings: ff.warnings().to_vec(),
     })
 }
 

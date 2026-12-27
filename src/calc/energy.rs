@@ -3,7 +3,7 @@
 use super::{SharedBuilder, to_flat, to_points};
 use crate::core::Molecule;
 use crate::error::Result;
-use crate::ff::{ForceField, ForceFieldBuilder};
+use crate::ff::{ForceField, ForceFieldBuilder, Warning};
 use crate::tasks::{Engine, JobHandle};
 use rayon::prelude::*;
 use std::sync::Arc;
@@ -18,6 +18,8 @@ pub struct EnergyResult {
     /// dE/dx per atom (kcal/mol/Å).
     pub gradient: Vec<[f64; 3]>,
     pub grad_rms: f64,
+    /// Atoms and terms the force field left out ([`crate::ff::warning`]).
+    pub warnings: Vec<Warning>,
 }
 
 /// Energy of `mol` at its current coordinates.
@@ -46,6 +48,7 @@ pub fn evaluate(ff: &dyn ForceField, coords: &[[f64; 3]]) -> EnergyResult {
         breakdown: ff.energy_breakdown(&pos),
         gradient: to_points(&g),
         grad_rms,
+        warnings: ff.warnings().to_vec(),
     }
 }
 

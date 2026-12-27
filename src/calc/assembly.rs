@@ -37,6 +37,7 @@ use crate::core::Molecule;
 use crate::core::geometry::{V3, centroid, kabsch};
 use crate::distgeom::{EmbedParams, EtkdgGenerator};
 use crate::error::{Error, Result};
+use crate::ff::Warning;
 use crate::ff::softcore::{Confinement, SoftCoreBuilder, SoftCoreInner, SoftCoreParams};
 use crate::optim::{self, MinimizeOptions, MinimizeResult, MinimizeStatus};
 use crate::perception::rings::RingInfo;
@@ -306,6 +307,8 @@ pub struct AssemblySearchResult {
     pub all: Vec<AssemblyStructure>,
     pub failed: usize,
     pub cancelled: bool,
+    /// Atoms and terms the force field left out ([`crate::ff::warning`]).
+    pub warnings: Vec<Warning>,
 }
 
 impl AssemblySearchResult {
@@ -1439,8 +1442,11 @@ fn search<B: SoftCoreInner>(
     if let Some(b) = structures.first() {
         complex.coords = b.coords.clone();
     }
+    let ff = builder.with_interfrag(true).build_dyn(&complex, &[])?;
+    let warnings = ff.warnings().to_vec();
     Ok(AssemblySearchResult {
         complex,
+        warnings,
         monomers: sys.monomers.iter().map(|m| m.mol.clone()).collect(),
         monomer_energies: sys.monomer_energies.clone(),
         copies: sys

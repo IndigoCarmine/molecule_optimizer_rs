@@ -9,8 +9,9 @@
 //! aromatic flags set by a reader.
 
 use super::gaff::{GaffVariant, gaff_assign};
-use super::mmff::{MmffMolProperties, MmffVariant};
+use super::mmff::{self, MmffMolProperties, MmffVariant};
 use super::uff::{atom_typer::atom_types_and_params, uff_atom_types};
+use super::warning::Warning;
 use crate::core::Molecule;
 use crate::error::Result;
 use crate::perception;
@@ -47,10 +48,13 @@ pub struct Assignment {
     pub formal_charges: Vec<f64>,
     /// Atoms without parameters.
     pub missing: Vec<usize>,
+    /// The same and missing terms, as the force field reports them.
+    pub warnings: Vec<Warning>,
 }
 
 impl Assignment {
-    /// `true` if every atom is typed and parameterized.
+    /// `true` if every atom is typed and parameterized (`warnings` also
+    /// covers bonds, angles and torsions).
     pub fn is_complete(&self) -> bool {
         self.missing.is_empty()
     }
@@ -92,6 +96,7 @@ pub fn assign(mol: &Molecule, kind: ForceFieldKind) -> Result<Assignment> {
                 mmff_types: Some(t),
                 partial_charges: Some(p.partial_charges().to_vec()),
                 formal_charges: p.formal_charges().to_vec(),
+                warnings: mmff::builder::missing(&p)?,
             })
         }
         ForceFieldKind::Uff => {
@@ -99,6 +104,7 @@ pub fn assign(mol: &Molecule, kind: ForceFieldKind) -> Result<Assignment> {
             let (_, params, _) = atom_types_and_params(&m);
             Ok(Assignment {
                 kind,
+                warnings: super::uff::missing(&m, &params),
                 missing: (0..params.len()).filter(|&i| params[i].is_none()).collect(),
                 types: labels,
                 mmff_types: None,
@@ -115,6 +121,7 @@ pub fn assign(mol: &Molecule, kind: ForceFieldKind) -> Result<Assignment> {
             let a = gaff_assign(&m, variant)?;
             Ok(Assignment {
                 kind,
+                warnings: a.missing(&m),
                 types: a.types,
                 mmff_types: None,
                 partial_charges: None,

@@ -44,6 +44,21 @@ Random molecules: `tools/rdkit_fuzz` generates random SMILES, embeds them with R
 
 Ring order follows RDKit 2026.09.3, which sorts the rings by size and then by atom indices (rdkit/rdkit#9839); MMFF aromaticity and 2D depiction depend on that order. The rings of a fused system are taken in that order too (`findFusedRingSystems`), which decides the layout of bridged systems and the canonical Kekulé structure. The distance bounds and the embedding checks also follow 2026.09.3, which changed the 1-4 distances (rdkit/rdkit#9720, #9730, #9734), the hydrogen-bond lower bounds of atom 0 (#9870), the center-in-volume test (#9801) and the gradient of the 6-fold ETKDG torsion term (#9699). On x86-64 Linux, ETKDGv3 embeddings of random molecules equal RDKit's bit for bit (except with non-tetrahedral stereo centers, which are not ported). The ring, depiction, bounds, embedding and conformer-search references were generated with RDKit 2026.09.3; the other references with 2026.09.1.
 
+## Missing parameters
+
+If a force field has no type or no parameters for a part of the molecule, the calculation goes on without these terms and says so, in the same form for UFF, MMFF and GAFF:
+
+```rust
+let r = calc::optimize::optimize(&mol, &builder, &opts)?;
+for w in &r.warnings { println!("{w}"); }
+// MMFF94: no atom type for Xe (atoms 6); left out of all terms
+```
+
+- Every result of `calc` has `warnings`; `ForceField::warnings()` and `assign()` give the same list. Each `Warning` has the force field, the kind, the types and all atoms concerned. The library prints nothing itself.
+- Check the list before you use an energy: it lacks the terms named there. Atoms that are in no term do not move and do not repel others.
+- An atom without a type or without van der Waals parameters has no charge interactions either, since a bare charge pulls other atoms onto it.
+- RDKit builds no MMFF force field for such molecules, and leaves the terms out silently for UFF.
+
 ## GAFF
 
 `ff::gaff` implements the general Amber force field from the original paper (J. Wang, R. M. Wolf, J. W. Caldwell, P. A. Kollman, D. A. Case, *J. Comput. Chem.* **25**, 1157 (2004)) and the public-domain parameter files in `src/data/gaff/`; it is not a port of another implementation and has no reference data from one.
@@ -60,7 +75,8 @@ let ff = builder.build(&mol, &[])?;
 - Atom types follow Table 1 and Fig. 1 of the paper; the types added later (`cz`, `ns`, `n7`, `c5`, ...) follow the descriptions in the parameter files and are used when the selected file has them.
 - Partial charges are supplied by the caller (the paper uses RESP or AM1-BCC charges; `mopac::am1_bcc_charges` computes the latter). Without charges there is no electrostatic term and `assign` reports a warning.
 - Bond and angle parameters missing from the table are estimated with the empirical rules of the paper (eqs. 3-6); torsions fall back to the entry of the equivalent paired types or of the basic types. `GaffAssignment` lists every such term.
-- If an atom has no type or no van der Waals parameters, or a term has no parameters even so, `build` fails and names them; `strict: false` leaves these terms out. Water needs GAFF 1.81: the GAFF2 files have no van der Waals parameters for it.
+- Water needs GAFF 1.81: the GAFF2 files have no van der Waals parameters for it.
+- `strict: true` turns missing parameters into an error (see below).
 - 1-4 interactions are scaled by 1/2 (van der Waals) and 1/1.2 (electrostatics); there is no cutoff. `FastBuilder` works in exact mode; the approximate non-bonded mode and soft-core potentials do not support GAFF yet. `GpuMinimizer` does (see [GPU](#gpu-optional)).
 
 ## AM1 (MOPAC)

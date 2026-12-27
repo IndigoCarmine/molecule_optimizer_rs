@@ -16,7 +16,7 @@
 //! Copyright (C) 2013-2025 Paolo Tosco, Greg Landrum and other RDKit
 //! contributors. BSD 3-Clause license (see `LICENSE-RDKIT.txt`).
 
-mod builder;
+pub(crate) mod builder;
 pub mod params;
 pub mod terms;
 mod typer;
@@ -77,6 +77,10 @@ impl DielectricModel {
 
 /// Builder for MMFF94 / MMFF94s force fields. Defaults match RDKit's
 /// `MMFFGetMoleculeForceField` / `MMFFOptimizeMolecule`.
+///
+/// Atoms without an MMFF type, for which RDKit builds no force field at all,
+/// are left out of all terms, and [`crate::ff::ForceField::warnings`] lists
+/// them. [`mmff_has_all_params`] tells whether there are any.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MmffBuilder {
     pub variant: MmffVariant,
@@ -119,12 +123,6 @@ impl MmffBuilder {
         props: &MmffMolProperties,
         constraints: &[Constraint],
     ) -> Result<ContribForceField> {
-        if !props.is_valid() {
-            return Err(Error::MissingParameters(format!(
-                "{}: missing MMFF atom types",
-                self.variant.name()
-            )));
-        }
         if props.atom_types().len() != mol.num_atoms() {
             return Err(Error::InvalidArgument(
                 "MMFF properties do not belong to this molecule".into(),

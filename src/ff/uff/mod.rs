@@ -81,10 +81,22 @@ pub fn uff_has_all_params(mol: &Molecule) -> bool {
     atom_typer::atom_types_and_params(mol).2
 }
 
+/// Atoms without parameters.
+pub(crate) fn missing(
+    mol: &Molecule,
+    params: &[Option<&'static AtomicParams>],
+) -> Vec<crate::ff::Warning> {
+    let mut w = crate::ff::warning::Collector::new("UFF");
+    for (i, _) in params.iter().enumerate().filter(|(_, p)| p.is_none()) {
+        w.atom_type(mol, i);
+    }
+    w.finish()
+}
+
 /// Builder for UFF force fields (RDKit `UFF::constructForceField`).
 ///
-/// Like RDKit, atoms without parameters are silently left out of the
-/// terms that need them, and hydrogens that are not explicit atoms are not
+/// Like RDKit, atoms without parameters are left out of the terms that need
+/// them ([`crate::ff::ForceField::warnings`] lists them), and hydrogens that are not explicit atoms are not
 /// represented.
 #[derive(Debug, Clone)]
 pub struct UffBuilder {
@@ -120,6 +132,7 @@ impl ForceFieldBuilder for UffBuilder {
             self.vdw_thresh,
             self.ignore_interfrag_interactions,
         )?;
+        ff.add_warnings(missing(mol, &params));
         ff.add_constraints(&mol.coords, constraints);
         Ok(ff)
     }

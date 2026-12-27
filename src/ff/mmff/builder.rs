@@ -13,9 +13,10 @@ use super::MmffBuilder;
 use super::terms::*;
 use super::typer::{MmffMolProperties, is_double_zero};
 use crate::core::{BondOrder, Hybridization, Molecule};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::ff::ContribForceField;
 use crate::ff::utils::BondDistances;
+use crate::ff::warning::{Collector, Warning};
 
 const RELATION_1_2: u8 = 0;
 const RELATION_1_3: u8 = 1;
@@ -53,6 +54,56 @@ fn torsion_bonds(mol: &Molecule) -> Vec<(usize, usize)> {
     out
 }
 
+/// The torsion terms, and the torsions without parameters.
+fn torsions(props: &MmffMolProperties) -> Result<(TorsionAngleContrib, Vec<[usize; 4]>)> {
+    let mol = &props.tm.mol;
+    let mut missing = Vec::new();
+    let mut tors = TorsionAngleContrib::default();
+    for (i2, i3) in torsion_bonds(mol) {
+        let hj = mol.atom(i2).hybridization;
+        let hk = mol.atom(i3).hybridization;
+        let ok = |h: Hybridization| h == Hybridization::SP2 || h == Hybridization::SP3;
+        if !(ok(hj) && ok(hk)) {
+            continue;
+        }
+        let bond = mol.bond_between(i2, i3).expect("torsion bond");
+        for &(i1, b1) in mol.atom_bonds(i2) {
+            if b1 == bond {
+                continue;
+            }
+            for &(i4, b2) in mol.atom_bonds(i3) {
+                if b2 == bond || b2 == b1 || i4 == i1 {
+                    continue;
+                }
+                match props.torsion_params(i1, i2, i3, i4) {
+                    Ok(Some((_, p))) => tors.add_term(i1, i2, i3, i4, p.v1, p.v2, p.v3),
+                    Ok(None) => {}
+                    Err(Error::MissingParameters(_)) => missing.push([i1, i2, i3, i4]),
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }
+    Ok((tors, missing))
+}
+
+/// Atoms without a type and `missing` torsions.
+fn warnings(props: &MmffMolProperties, missing: &[[usize; 4]]) -> Vec<Warning> {
+    let mut w = Collector::new(props.variant().name());
+    for i in (0..props.atom_types().len()).filter(|&i| !props.typed(&[i])) {
+        w.atom_type(&props.tm.mol, i);
+    }
+    for t in missing {
+        w.term(t, |i| props.atom_type(i).to_string());
+    }
+    w.finish()
+}
+
+/// What the force field of these properties leaves out.
+pub(crate) fn missing(props: &MmffMolProperties) -> Result<Vec<Warning>> {
+    Ok(warnings(props, &torsions(props)?.1))
+}
+
 /// Builds the MMFF contributions for `mol` (coordinates taken from
 /// `coords`) with the given molecule properties.
 pub(crate) fn add_mmff_terms(
@@ -82,7 +133,7 @@ pub(crate) fn add_mmff_terms(
     // angles
     let mut angles = AngleBendContrib::default();
     for j in 0..n {
-        if mol.degree(j) == 1 {
+        if mol.degree(j) == 1 || !props.typed(&[j]) {
             continue;
         }
         let central = params
@@ -106,7 +157,7 @@ pub(crate) fn add_mmff_terms(
     // stretch-bend
     let mut stbn = StretchBendContrib::default();
     for j in 0..n {
-        if mol.degree(j) == 1 {
+        if mol.degree(j) == 1 || !props.typed(&[j]) {
             continue;
         }
         let central = params
@@ -160,29 +211,8 @@ pub(crate) fn add_mmff_terms(
     }
 
     // torsions
-    let mut tors = TorsionAngleContrib::default();
-    for (i2, i3) in torsion_bonds(mol) {
-        let hj = mol.atom(i2).hybridization;
-        let hk = mol.atom(i3).hybridization;
-        let ok = |h: Hybridization| h == Hybridization::SP2 || h == Hybridization::SP3;
-        if !(ok(hj) && ok(hk)) {
-            continue;
-        }
-        let bond = mol.bond_between(i2, i3).expect("torsion bond");
-        for &(i1, b1) in mol.atom_bonds(i2) {
-            if b1 == bond {
-                continue;
-            }
-            for &(i4, b2) in mol.atom_bonds(i3) {
-                if b2 == bond || b2 == b1 || i4 == i1 {
-                    continue;
-                }
-                if let Some((_, p)) = props.torsion_params(i1, i2, i3, i4)? {
-                    tors.add_term(i1, i2, i3, i4, p.v1, p.v2, p.v3);
-                }
-            }
-        }
-    }
+    let (tors, missing) = torsions(props)?;
+    ff.add_warnings(warnings(props, &missing));
     if !tors.is_empty() {
         ff.add_contrib(Box::new(tors));
     }

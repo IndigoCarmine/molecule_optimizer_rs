@@ -194,12 +194,6 @@ pub(crate) fn extract_mmff_with(
     props: &MmffMolProperties,
     b: &MmffBuilder,
 ) -> Result<NbParams> {
-    if !props.is_valid() {
-        return Err(Error::MissingParameters(format!(
-            "{}: missing MMFF atom types",
-            b.variant.name()
-        )));
-    }
     let n = mol.num_atoms();
     let types = props.atom_types();
     let mut index: HashMap<u8, u32> = HashMap::new();
@@ -218,13 +212,13 @@ pub(crate) fn extract_mmff_with(
     let mut p3 = vec![0.0; nt * nt];
     for a in 0..nt {
         for c in 0..nt {
-            let v = props
+            // atoms without a type: no well depth
+            let (r, eps) = props
                 .vdw_params(rep[a], rep[c])
-                .ok_or_else(|| Error::MissingParameters("MMFF van der Waals parameters".into()))?;
-            let r = v.r_ij_star;
+                .map_or((1.0, 0.0), |v| (v.r_ij_star, v.epsilon));
             let r2 = r * r;
             p1[a * nt + c] = r;
-            p2[a * nt + c] = v.epsilon;
+            p2[a * nt + c] = eps;
             p3[a * nt + c] = r2 * r2 * r2 * r;
         }
     }

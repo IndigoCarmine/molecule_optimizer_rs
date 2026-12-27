@@ -44,7 +44,7 @@ use crate::fast::{
     aggregate::{AggregateOptions, AggregateResult},
     gpu::{Aggregate, GpuMinimizer, run_chains},
 };
-use crate::ff::{ForceField, ForceFieldBuilder};
+use crate::ff::{ForceField, ForceFieldBuilder, Warning};
 use crate::optim::{self, IterationInfo, MinimizeOptions, MinimizeStatus};
 use crate::tasks::{Engine, JobContext, JobHandle};
 use rand::{Rng, SeedableRng};
@@ -210,6 +210,8 @@ pub struct BasinHoppingResult {
     /// Moves rejected because the minimization failed.
     pub rejected_failed: usize,
     pub cancelled: bool,
+    /// Atoms and terms the force field left out ([`crate::ff::warning`]).
+    pub warnings: Vec<Warning>,
 }
 
 impl BasinHoppingResult {
@@ -701,7 +703,9 @@ pub(crate) fn finish(
             })
             .collect()
     };
-    finish_with(mol, moves, opts, chains, cancelled, &polish)
+    let mut r = finish_with(mol, moves, opts, chains, cancelled, &polish);
+    r.warnings = ff.warnings().to_vec();
+    r
 }
 
 /// Minimizes structures to the end: coordinates, energies, status.
@@ -1117,7 +1121,9 @@ fn search_aggregate(
             })
             .collect()
     };
-    Ok(finish_with(mol, moves, opts, chains, cancelled, &polish))
+    let mut r = finish_with(mol, moves, opts, chains, cancelled, &polish);
+    r.warnings = ff.warnings().to_vec();
+    Ok(r)
 }
 
 #[cfg(feature = "gpu")]

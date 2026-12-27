@@ -800,31 +800,26 @@ fn optimization_and_strict_mode() {
             assert!(d > 0.9 && d < 1.9, "{name}: bond length {d}");
         }
     }
+    // missing parameters: an error in strict mode only
     let si = mol3d(&[14, 6], &[(0, 1, 1)]);
-    let message = |m: &Molecule, b: &GaffBuilder| match b.build(m, &[]) {
-        Err(Error::MissingParameters(e)) => e,
-        r => panic!("{:?}", r.map(|_| ())),
-    };
-    let mut b = GaffBuilder::default();
-    let e = message(&si, &b);
-    assert!(e.contains("no atom type for atoms 0 (Z = 14)"), "{e}");
-    let mut a = gaff_assign(&si, GaffVariant::Gaff).unwrap();
-    a.missing_bonds = vec![[0, 1]; 7];
-    let e = a.describe_missing(&si);
-    let bonds = ["0-1 (?-c3)"; 5].join(", ");
-    assert!(
-        e.ends_with(&format!("no parameters for bonds {bonds} and 2 more")),
-        "{e}"
-    );
-    b.strict = false;
-    assert!(b.build(&si, &[]).is_ok());
-    // water: only the file of GAFF 1.81 has its van der Waals parameters
     let water = mol3d(&[8], &[]);
-    assert!(GaffBuilder::default().build(&water, &[]).is_ok());
+    let build = |m: &Molecule, variant, strict| {
+        let b = GaffBuilder {
+            strict,
+            ..GaffBuilder::new(variant)
+        };
+        b.build(m, &[]).map(|_| ())
+    };
+    assert!(build(&si, GaffVariant::Gaff, false).is_ok());
+    match build(&si, GaffVariant::Gaff, true) {
+        Err(Error::MissingParameters(e)) => assert!(e.contains("no atom type for Si"), "{e}"),
+        r => panic!("{r:?}"),
+    }
+    // water: only the file of GAFF 1.81 has its van der Waals parameters
+    assert!(build(&water, GaffVariant::Gaff, true).is_ok());
     for v in [GaffVariant::Gaff211, GaffVariant::Gaff2] {
-        let e = message(&water, &GaffBuilder::new(v));
-        assert!(e.contains("0 (ow), 1 (hw), 2 (hw)"), "{e}");
-        assert!(e.contains("GAFF 1.81"), "{e}");
+        assert!(build(&water, v, false).is_ok());
+        assert!(build(&water, v, true).is_err());
     }
     // implicit hydrogens are rejected
     let mut m = Molecule::new();

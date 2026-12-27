@@ -6,7 +6,7 @@ use crate::core::geometry::{
     V3, add, angle, cross, dihedral, dist, normalize, rotate_about_axis, scale, sub,
 };
 use crate::error::{Error, Result};
-use crate::ff::{Constraint, ForceField, ForceFieldBuilder};
+use crate::ff::{Constraint, ForceField, ForceFieldBuilder, Warning};
 use crate::optim::{self, MinimizeOptions, MinimizeStatus};
 use crate::tasks::{CtxObserver, Engine, JobContext, JobHandle};
 use rayon::prelude::*;
@@ -229,6 +229,8 @@ pub struct ScanResult {
     /// Computed points sorted in row-major grid order.
     pub points: Vec<ScanPoint>,
     pub cancelled: bool,
+    /// Atoms and terms the force field left out ([`crate::ff::warning`]).
+    pub warnings: Vec<Warning>,
 }
 
 impl ScanResult {
@@ -422,10 +424,12 @@ impl ScanCtx<'_> {
             }
         }
         points.sort_by_key(|p| flat_index(&p.index, &self.shape));
+        let ff = self.builder.build_dyn(self.mol, &[])?;
         Ok(ScanResult {
             shape: self.shape.clone(),
             points,
             cancelled,
+            warnings: ff.warnings().to_vec(),
         })
     }
 }

@@ -66,6 +66,9 @@ pub use terms::{CoulombContrib, FourierTorsionContrib, HarmonicAngleContrib};
 /// [`GaffBuilder::coulomb_constant`] to compare with them.
 pub const COULOMB_CONSTANT: f64 = 332.063_71;
 
+const NO_CHARGES: &str =
+    "no partial charges were given: all charges are zero and there is no electrostatic term";
+
 /// Builder for GAFF force fields.
 #[derive(Debug, Clone)]
 pub struct GaffBuilder {
@@ -84,10 +87,8 @@ pub struct GaffBuilder {
     pub coulomb_constant: f64,
     /// Skip non-bonded terms between different fragments (default `false`).
     pub ignore_interfrag_interactions: bool,
-    /// Fail if an atom has no type or no van der Waals parameters, or a
-    /// bond, angle or torsion has no parameters (default `true`). `false`
-    /// leaves such terms out. Atoms that then have a charge but no van der
-    /// Waals term can collapse onto others.
+    /// Fail where parameters are missing (default `false`: leave the atoms
+    /// and terms out, see [`crate::ff::ForceField::warnings`]).
     pub strict: bool,
 }
 
@@ -107,7 +108,7 @@ impl GaffBuilder {
             scale14_ele: 1.0 / 1.2,
             coulomb_constant: COULOMB_CONSTANT,
             ignore_interfrag_interactions: false,
-            strict: true,
+            strict: false,
         }
     }
 
@@ -134,7 +135,7 @@ impl GaffBuilder {
         self.check_charges(mol)?;
         let (mut a, _) = builder::parameterize(mol, self.variant)?;
         if self.charges.is_none() {
-            a.warnings.push("no partial charges were given: all charges are zero and there is no electrostatic term".into());
+            a.warnings.push(NO_CHARGES.into());
         }
         Ok(a)
     }
@@ -150,16 +151,18 @@ impl ForceFieldBuilder for GaffBuilder {
             return Err(Error::InvalidArgument("molecule has no coordinates".into()));
         }
         self.check_charges(mol)?;
-        let (a, terms) = builder::parameterize(mol, self.variant)?;
+        let (mut a, terms) = builder::parameterize(mol, self.variant)?;
+        if self.charges.is_none() {
+            a.warnings.push(NO_CHARGES.into());
+        }
+        let missing = a.missing(mol);
         if self.strict && !a.is_complete() {
-            return Err(Error::MissingParameters(format!(
-                "{}: {}",
-                self.name(),
-                a.describe_missing(mol)
-            )));
+            let all: Vec<String> = missing.iter().map(|w| w.to_string()).collect();
+            return Err(Error::MissingParameters(all.join("; ")));
         }
         let mut ff = ContribForceField::new(mol.num_atoms(), 3);
         ff.add_contribs(builder::build_contribs(mol, &terms, self)?);
+        ff.add_warnings(missing);
         ff.add_constraints(&mol.coords, constraints);
         Ok(ff)
     }

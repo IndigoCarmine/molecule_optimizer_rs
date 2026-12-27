@@ -533,8 +533,7 @@ impl GpuMinimizer {
     /// use molecule_optimizer_rs::fast::{FastBuilder, FastOptions};
     /// use molecule_optimizer_rs::ff::mmff::MmffBuilder;
     /// # fn f(droplet: molecule_optimizer_rs::Molecule) -> molecule_optimizer_rs::Result<()> {
-    /// let mmff = MmffBuilder { ignore_interfrag_interactions: false, ..Default::default() };
-    /// let ff = FastBuilder::new(mmff, FastOptions::exact()).build_fast(&droplet, &[])?;
+    /// let ff = FastBuilder::new(MmffBuilder::default(), FastOptions::exact()).build_fast(&droplet, &[])?;
     /// let gpu = GpuMinimizer::new(&GpuContext::new_blocking()?);
     /// let mut pos = droplet.flat_coords();
     /// let r = gpu.minimize_aggregate(&ff, &mut pos, &AggregateOptions::default())?;

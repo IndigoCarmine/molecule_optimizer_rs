@@ -883,11 +883,15 @@ fn invalid_settings_are_rejected() {
         )
         .is_err()
     );
+    let no_interfrag = MmffBuilder {
+        ignore_interfrag_interactions: true,
+        ..Default::default()
+    };
     // PME cannot ignore interfragment interactions
     assert!(
         build_approx_nonbonded(
             &mol,
-            &MmffBuilder::default(),
+            &no_interfrag,
             &opts(6.0, 0.5, VdwModifier::PotentialShift, pme(1e-5, 1.0, 4)),
             true
         )
@@ -896,7 +900,7 @@ fn invalid_settings_are_rejected() {
     // but reaction field can (and then waters do not interact)
     let b = build_approx_nonbonded(
         &mol,
-        &MmffBuilder::default(),
+        &no_interfrag,
         &opts(6.0, 0.5, VdwModifier::PotentialShift, RF_INF),
         true,
     )

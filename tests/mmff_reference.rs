@@ -134,7 +134,11 @@ fn run_set(sdf: &str, reff: &str, variant: MmffVariant) -> Stats {
     let refs = parse_ref(&ref_text);
     assert_eq!(mols.len(), refs.len(), "{sdf}: record count");
     let mut st = Stats::default();
-    let builder = MmffBuilder::new(variant);
+    // RDKit's default
+    let builder = MmffBuilder {
+        ignore_interfrag_interactions: true,
+        ..MmffBuilder::new(variant)
+    };
     let opts = MinimizeOptions::default();
     for (m, r) in mols.into_iter().zip(&refs) {
         if r.status != "ok" {

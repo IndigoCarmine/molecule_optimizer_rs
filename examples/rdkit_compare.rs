@@ -30,8 +30,14 @@ fn run(m: &Molecule) -> String {
     let (id, ff_kind, mode) = (prop(m, "JOB_ID"), prop(m, "FF"), prop(m, "MODE"));
     let head = format!("{id}\t{ff_kind}\t{mode}");
     let builder: Box<dyn ForceFieldBuilder> = match ff_kind {
-        "MMFF" => Box::new(MmffBuilder::default()),
-        "UFF" => Box::new(UffBuilder::default()),
+        "MMFF" => Box::new(MmffBuilder {
+            ignore_interfrag_interactions: true, // RDKit's default
+            ..Default::default()
+        }),
+        "UFF" => Box::new(UffBuilder {
+            ignore_interfrag_interactions: true,
+            ..Default::default()
+        }),
         other => return format!("{head}\tbuild_error\t\t\t\t\tunknown FF {other:?}"),
     };
     let ff = match builder.build_dyn(m, &[]) {

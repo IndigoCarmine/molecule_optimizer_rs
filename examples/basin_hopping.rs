@@ -35,14 +35,7 @@ fn main() -> Result<()> {
     let mut number = |d: usize| args.next().and_then(|s| s.parse().ok()).unwrap_or(d);
     let (num_chains, num_hops) = (number(500), number(50));
     let mol = io::read_file(&path)?.remove(0);
-    let builder = FastBuilder::new(
-        MmffBuilder {
-            // complexes: molecules must see each other
-            ignore_interfrag_interactions: false,
-            ..Default::default()
-        },
-        FastOptions::exact(),
-    );
+    let builder = FastBuilder::new(MmffBuilder::default(), FastOptions::exact());
     let opts = BasinHoppingOptions {
         num_chains,
         num_hops,

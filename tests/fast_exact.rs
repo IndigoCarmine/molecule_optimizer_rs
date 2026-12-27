@@ -15,10 +15,12 @@ use molecule_optimizer_rs::calc::{
 use molecule_optimizer_rs::fast::{FastBuilder, FastForceField, FastOptions};
 use molecule_optimizer_rs::ff::mmff::{DielectricModel, MmffBuilder, MmffVariant};
 use molecule_optimizer_rs::ff::uff::UffBuilder;
-use molecule_optimizer_rs::ff::{Constraint, ContribForceField, ForceField, ForceFieldBuilder};
+use molecule_optimizer_rs::ff::{
+    Constraint, ContribForceField, ForceField, ForceFieldBuilder, gradient_error,
+};
 use molecule_optimizer_rs::io::{molfile::read_sdf_lenient, read_molfile};
 use molecule_optimizer_rs::optim::{MinimizeOptions, NoObserver, minimize};
-use molecule_optimizer_rs::{Atom, Molecule, Result};
+use molecule_optimizer_rs::{Atom, Molecule, Result, perception};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -807,6 +809,43 @@ impl<B: ForceFieldBuilder> ForceFieldBuilder for Plain<B> {
     fn build(&self, mol: &Molecule, constraints: &[Constraint]) -> Result<ContribForceField> {
         self.0.build(mol, constraints)
     }
+}
+
+#[test]
+fn molecules_interact_by_default() {
+    // two paracetamol molecules, the second shifted by 3.3 Å
+    let mut mol = paracetamol();
+    let one = mol.clone();
+    let n = one.num_atoms();
+    for (a, x) in one.atoms().iter().zip(&one.coords) {
+        mol.add_atom(a.clone(), [x[0], x[1], x[2] + 3.3]);
+    }
+    for b in one.bonds() {
+        mol.add_bond(b.begin + n, b.end + n, b.order);
+    }
+    perception::sanitize(&mut mol).unwrap();
+    let e = |m: &Molecule, b: &dyn ForceFieldBuilder| calc::energy::energy(m, b).unwrap().total;
+    let mmff = |ignore_interfrag_interactions| MmffBuilder {
+        ignore_interfrag_interactions,
+        ..Default::default()
+    };
+    let uff = |ignore_interfrag_interactions| UffBuilder {
+        ignore_interfrag_interactions,
+        ..Default::default()
+    };
+    let m = MmffBuilder::default();
+    let u = UffBuilder::default();
+    let apart = [2.0 * e(&one, &m), 2.0 * e(&one, &u)];
+    assert_eq!(e(&mol, &m), e(&mol, &mmff(false)));
+    assert_eq!(e(&mol, &u), e(&mol, &uff(false)));
+    for (b, apart) in [(&m as &dyn ForceFieldBuilder, apart[0]), (&u, apart[1])] {
+        let d = e(&mol, b) - apart;
+        assert!(d.abs() > 0.1, "{}: {d}", b.name());
+        let ff = b.build_dyn(&mol, &[]).unwrap();
+        assert!(gradient_error(&*ff, &mol.flat_coords()) < 1e-4);
+    }
+    assert!((e(&mol, &mmff(true)) - apart[0]).abs() < 1e-9);
+    assert!((e(&mol, &uff(true)) - apart[1]).abs() < 1e-9);
 }
 
 #[test]

@@ -93,7 +93,8 @@ pub(crate) fn missing(
     w.finish()
 }
 
-/// Builder for UFF force fields (RDKit `UFF::constructForceField`).
+/// Builder for UFF force fields (RDKit `UFF::constructForceField`, except
+/// that molecules interact by default).
 ///
 /// Like RDKit, atoms without parameters are left out of the terms that need
 /// them ([`crate::ff::ForceField::warnings`] lists them), and hydrogens that are not explicit atoms are not
@@ -103,7 +104,8 @@ pub struct UffBuilder {
     /// Non-bonded pairs farther apart than `vdw_thresh · x_ij` at build time
     /// are skipped (RDKit `vdwThresh`, default 10.0).
     pub vdw_thresh: f64,
-    /// Skip non-bonded terms between different fragments (default `true`).
+    /// Skip non-bonded terms between different fragments (default `false`:
+    /// molecules interact; RDKit's default is `true`).
     pub ignore_interfrag_interactions: bool,
 }
 
@@ -111,7 +113,7 @@ impl Default for UffBuilder {
     fn default() -> Self {
         UffBuilder {
             vdw_thresh: 10.0,
-            ignore_interfrag_interactions: true,
+            ignore_interfrag_interactions: false,
         }
     }
 }

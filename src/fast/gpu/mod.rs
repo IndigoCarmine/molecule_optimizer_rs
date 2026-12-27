@@ -17,7 +17,8 @@
 //! * [`GpuBatch`]: many independent small systems (conformers, different
 //!   molecules) per dispatch.
 //! * [`GpuMinimizer`]: whole minimizations of many small molecules (exact
-//!   mode: all pairs), with the BFGS steps on the GPU.
+//!   mode: all pairs), with the BFGS steps on the GPU;
+//!   [`GpuMinimizer::minimize_aggregate`]: one large aggregate.
 //! * [`GpuFft3d`]: the WGSL Stockham FFT used by PME (radix 2, 3, 4, 5, 7,
 //!   8, 9), standalone.
 //!
@@ -39,18 +40,22 @@
 //! PME charge spreading uses 64-bit fixed-point integer atomics, which are
 //! order independent. Results are bitwise reproducible run-to-run.
 
+mod aggregate;
 mod batch;
 mod context;
 mod engine;
 mod fft;
+mod hopping;
 mod minimize;
 mod nonbonded;
 mod pme;
 mod util;
 
+pub(crate) use aggregate::Aggregate;
 pub use batch::GpuBatch;
 pub use context::{GpuContext, GpuContextOptions, enumerate_adapters};
 pub use fft::GpuFft3d;
+pub(crate) use hopping::run_chains;
 pub use minimize::{GpuMinimizeOptions, GpuMinimized, GpuMinimizer};
 pub(crate) use nonbonded::build_gpu_nonbonded_with;
 pub use nonbonded::{WgpuNonbonded, build_gpu_nonbonded};

@@ -4,6 +4,7 @@
 //! [`crate::tasks::JobHandle`] whose snapshot holds the current coordinates.
 
 pub mod assembly;
+pub mod basin_hopping;
 pub mod build;
 pub mod conformer;
 pub mod energy;
@@ -38,6 +39,12 @@ pub(crate) fn to_flat(pts: &[[f64; 3]]) -> Vec<f64> {
 pub use assembly::{
     AssemblyInput, AssemblyMode, AssemblySearchOptions, AssemblySearchResult,
     AssemblySearchSnapshot, AssemblyStructure, MonomerConformers,
+};
+#[cfg(feature = "gpu")]
+pub use basin_hopping::basin_hopping_gpu;
+pub use basin_hopping::{
+    BasinHoppingOptions, BasinHoppingResult, BasinHoppingSnapshot, BasinMinimum, HoppingStart,
+    MoveSet, basin_hopping,
 };
 pub use build::build_3d;
 pub use conformer::{

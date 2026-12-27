@@ -351,7 +351,7 @@ pub fn combine_molecules(list: &[(Molecule, usize)]) -> Molecule {
 }
 
 /// The sub-molecule made of `atoms` (in that order).
-fn extract_molecule(mol: &Molecule, atoms: &[usize]) -> Molecule {
+pub(super) fn extract_molecule(mol: &Molecule, atoms: &[usize]) -> Molecule {
     let mut map = vec![usize::MAX; mol.num_atoms()];
     let mut m = Molecule::new();
     for (k, &a) in atoms.iter().enumerate() {
@@ -399,7 +399,7 @@ fn splitmix64(mut z: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-fn random_rotation(rng: &mut ChaCha8Rng) -> [[f64; 3]; 3] {
+pub(super) fn random_rotation(rng: &mut ChaCha8Rng) -> [[f64; 3]; 3] {
     let q = loop {
         let mut q = [0.0f64; 4];
         for v in &mut q {
@@ -431,7 +431,7 @@ fn random_rotation(rng: &mut ChaCha8Rng) -> [[f64; 3]; 3] {
     ]
 }
 
-fn random_in_ball(rng: &mut ChaCha8Rng, r: f64) -> V3 {
+pub(super) fn random_in_ball(rng: &mut ChaCha8Rng, r: f64) -> V3 {
     loop {
         let p = [
             rng.gen_range(-1.0..1.0),
@@ -444,7 +444,7 @@ fn random_in_ball(rng: &mut ChaCha8Rng, r: f64) -> V3 {
     }
 }
 
-fn mat_vec(m: &[[f64; 3]; 3], v: V3) -> V3 {
+pub(super) fn mat_vec(m: &[[f64; 3]; 3], v: V3) -> V3 {
     [0, 1, 2].map(|i| m[i][0] * v[0] + m[i][1] * v[1] + m[i][2] * v[2])
 }
 

@@ -2,9 +2,7 @@
 //! tables: what the GPU shaders and the block preconditioner work on.
 
 use super::FastForceField;
-use crate::ff::gaff::{CoulombContrib, FourierTorsionContrib, HarmonicAngleContrib};
-use rayon::prelude::*;
-use std::collections::HashMap;
+use crate::ff::gaff::{FourierTorsionContrib, HarmonicAngleContrib};
 
 pub(crate) fn u(x: usize) -> u32 {
     u32::try_from(x).expect("GPU table exceeds u32")
@@ -27,8 +25,6 @@ pub(crate) struct GaffTerms {
     pub(crate) torsions: [Vec<u32>; 4],
     /// k, cos(phase), periodicity
     pub(crate) torsion_par: [Vec<f64>; 3],
-    /// Charge products.
-    pub(crate) coulomb: HashMap<(u32, u32), f64>,
 }
 
 /// Force field of one or more structures, ready to be packed.
@@ -60,9 +56,6 @@ impl<'a> Source<'a> {
                     g.torsion_par[0].push(t.force_constant);
                     g.torsion_par[1].push(t.cos_phase);
                     g.torsion_par[2].push(f64::from(t.periodicity));
-                } else if let Some(t) = a.and_then(|a| a.downcast_ref::<CoulombContrib>()) {
-                    let (i, j) = (u(t.idx1.min(t.idx2)), u(t.idx1.max(t.idx2)));
-                    *g.coulomb.entry((i, j)).or_default() += t.qq;
                 } else {
                     known = false;
                 }
@@ -72,7 +65,11 @@ impl<'a> Source<'a> {
         let mmff = b.mmff_bonds.a.len() + b.mmff_angles.a.len() > 0
             || ff.exact_nonbonded().is_some_and(|nb| nb.is_mmff());
         let uff = b.uff_angles.a.len() + b.uff_torsions.a.len() + b.uff_inversions.a.len() > 0;
-        let form = match (mmff, uff, !opaque.is_empty()) {
+        let charged = !mmff
+            && ff
+                .exact_nonbonded()
+                .is_some_and(|nb| nb.has_electrostatics());
+        let form = match (mmff, uff, charged || !opaque.is_empty()) {
             (true, false, false) => Some(Form::Mmff),
             (false, true, false) => Some(Form::Uff),
             (false, false, true) => Some(Form::Gaff),
@@ -140,61 +137,36 @@ impl<'a> Source<'a> {
             }
         }
     }
-
-    /// Every nonbonded pair with its parameters
-    /// (see [`super::ExactNonbonded::pair_at`]; GAFF: `x_ij`, well depth,
-    /// scaled charge product).
-    pub(crate) fn pairs(&self, form: Form) -> Vec<Pair> {
-        let mut v: Vec<Pair> = self.ff.exact_nonbonded().map_or(Vec::new(), |nb| {
-            (0..nb.pair_count())
-                .into_par_iter()
-                .map(|t| nb.pair_at(t))
-                .collect()
-        });
-        if form == Form::Gaff {
-            // one entry per pair with both of its parts
-            let mut charges = self.gaff.coulomb.clone();
-            for (i, j, _, p) in &mut v {
-                p[2] = charges.remove(&(*i.min(j), *i.max(j))).unwrap_or(0.0);
-            }
-            let mut rest: Vec<_> = charges.into_iter().collect();
-            rest.sort_unstable_by_key(|r| r.0);
-            v.extend(
-                rest.into_iter()
-                    .map(|((i, j), qq)| (i, j, false, [1.0, 0.0, qq])),
-            );
-        }
-        v
-    }
 }
 
-/// The pairs of [`Source::pairs`] one by one, without a list of all (80 MB for
-/// 2000 atoms) where possible.
-pub(crate) enum Pairs<'a> {
-    Direct(&'a crate::fast::ExactNonbonded),
-    List(Vec<Pair>),
+/// The nonbonded pairs with their parameters, read one by one (a list of all
+/// takes 80 MB for 2000 atoms).
+pub(crate) struct Pairs<'a> {
+    nb: Option<&'a crate::fast::ExactNonbonded>,
+    gaff: bool,
 }
 
 impl<'a> Pairs<'a> {
     pub(crate) fn new(src: &Source<'a>, form: Form) -> Pairs<'a> {
-        match src.ff.exact_nonbonded() {
-            Some(nb) if form != Form::Gaff => Pairs::Direct(nb),
-            _ => Pairs::List(src.pairs(form)),
+        Pairs {
+            nb: src.ff.exact_nonbonded(),
+            gaff: form == Form::Gaff,
         }
     }
 
     pub(crate) fn len(&self) -> usize {
-        match self {
-            Pairs::Direct(nb) => nb.pair_count(),
-            Pairs::List(v) => v.len(),
-        }
+        self.nb.map_or(0, |nb| nb.pair_count())
     }
 
+    /// Pair `t` (see [`super::ExactNonbonded::pair_at`]; GAFF: `x_ij`, well
+    /// depth, scaled charge product).
     pub(crate) fn get(&self, t: usize) -> Pair {
-        match self {
-            Pairs::Direct(nb) => nb.pair_at(t),
-            Pairs::List(v) => v[t],
+        let nb = self.nb.expect("a force field with pairs");
+        let mut p = nb.pair_at(t);
+        if self.gaff {
+            p.3[2] = nb.charge_product(t);
         }
+        p
     }
 
     /// Ranges of about equal size, one per thread.

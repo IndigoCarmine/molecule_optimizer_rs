@@ -2,7 +2,8 @@
 //! tables, and the per-molecule typing/parameter templates used by the
 //! [`super::FastBuilder`] cache.
 //!
-//! Known contribs (every UFF and MMFF term type and the constraint contribs)
+//! Known contribs (every UFF and MMFF term type, GAFF's nonbonded terms and the
+//! constraint contribs)
 //! are recognized through [`Contrib::as_any`]; anything else is kept as an
 //! opaque contrib that is evaluated as is. The order in which the term
 //! categories first appear is recorded so that energy breakdowns report the
@@ -17,9 +18,10 @@ use crate::ff::constraints::{
     AngleConstraintContrib, DistanceConstraintContrib, PositionConstraintContrib,
     TorsionConstraintContrib,
 };
+use crate::ff::gaff::CoulombContrib;
 use crate::ff::mmff::{self, MmffBuilder, MmffMolProperties};
 use crate::ff::uff::{self, UffBuilder};
-use crate::ff::{Contrib, ContribForceField};
+use crate::ff::{Contrib, ContribForceField, TermList};
 use std::any::Any;
 use std::sync::Arc;
 
@@ -108,6 +110,27 @@ pub fn compile(contribs: &[Box<dyn Contrib>], skip_nonbonded: bool) -> Compiled 
     let b = &mut out.bonded;
     let mut terms: Vec<Option<&dyn Any>> = Vec::new();
     for (ci, c) in contribs.iter().enumerate() {
+        // the pairs of GAFF: millions of terms in a large system
+        let list = c.as_any();
+        if let Some(l) = list.and_then(|a| a.downcast_ref::<TermList<CoulombContrib>>()) {
+            // the approximate mode does not know them
+            if !skip_nonbonded && l.terms().iter().all(|t| out.nb.add_coulomb(t)) {
+                if !seen_nb {
+                    seen_nb = true;
+                    out.segments.push(Segment::Nonbonded);
+                }
+                continue;
+            }
+        }
+        if let Some(l) = list.and_then(|a| a.downcast_ref::<TermList<uff::VdwContrib>>()) {
+            if skip_nonbonded || l.terms().iter().all(|t| out.nb.add_uff(t)) {
+                if !seen_nb {
+                    seen_nb = true;
+                    out.segments.push(Segment::Nonbonded);
+                }
+                continue;
+            }
+        }
         // a term list is compiled term by term (an opaque one is recorded once)
         terms.clear();
         c.visit_terms(&mut |a| terms.push(a));

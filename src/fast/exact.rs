@@ -14,6 +14,9 @@
 //!   pair counts (depending only on the pair list and the grain); each
 //!   chunk has its own gradient buffer and the buffers are reduced in chunk
 //!   order, so results are bit-identical for any thread count.
+//! * GAFF's Lennard-Jones and Coulomb terms of a pair are merged into one
+//!   entry of the UFF kind with a charge product; the summation order then
+//!   differs from the wrapped contribs', so energies agree to rounding only.
 //! * [`NbTemplate::select`] re-selects the pair set for a new geometry with
 //!   the builder's exact rule (topological exclusions, fragments and the
 //!   build-time distance threshold) using a cell grid, i.e. in
@@ -110,24 +113,27 @@ pub struct Pair {
 #[derive(Debug, Default)]
 pub(crate) struct PairArrays {
     mmff: bool,
+    /// The pairs have charge terms.
+    charged: bool,
     i: Vec<u32>,
     j: Vec<u32>,
     p: Vec<u32>,
     flags: Vec<u8>,
-    /// Charge terms (MMFF only).
+    /// Charge terms (MMFF), charge products (GAFF; empty: no charges).
     ct: Vec<f64>,
 }
 
 impl PairArrays {
     /// Empty arrays with room for `cap` pairs.
-    pub(crate) fn with_capacity(mmff: bool, cap: usize) -> Self {
+    pub(crate) fn with_capacity(mmff: bool, charged: bool, cap: usize) -> Self {
         PairArrays {
             mmff,
+            charged,
             i: Vec::with_capacity(cap),
             j: Vec::with_capacity(cap),
             p: Vec::with_capacity(cap),
             flags: Vec::with_capacity(cap),
-            ct: Vec::with_capacity(if mmff { cap } else { 0 }),
+            ct: Vec::with_capacity(if charged { cap } else { 0 }),
         }
     }
     #[inline]
@@ -136,7 +142,7 @@ impl PairArrays {
         self.j.push(pr.j);
         self.p.push(pr.p);
         self.flags.push(pr.flags);
-        if self.mmff {
+        if self.charged {
             self.ct.push(pr.ct);
         }
     }
@@ -191,6 +197,7 @@ impl ExactNonbonded {
     ) -> Self {
         let PairArrays {
             mmff,
+            charged: _,
             mut i,
             mut j,
             mut p,
@@ -204,7 +211,7 @@ impl ExactNonbonded {
             j.len() == i.len()
                 && p.len() == i.len()
                 && flags.len() == i.len()
-                && ct.len() == if mmff { i.len() } else { 0 }
+                && (ct.len() == i.len() || !mmff && ct.is_empty())
         );
         let mut row_start = vec![0u32; n_atoms + 1];
         let mut last = 0u32;
@@ -230,9 +237,9 @@ impl ExactNonbonded {
         let has_vdw = if mmff {
             flags.iter().any(|f| f & F_VDW != 0)
         } else {
-            !i.is_empty()
+            flags.iter().any(|f| f & F_VDW != 0)
         };
-        let has_ele = mmff && flags.iter().any(|f| f & F_ELE != 0);
+        let has_ele = flags.iter().any(|f| f & F_ELE != 0);
         let mut nb = ExactNonbonded {
             mmff,
             n_atoms,
@@ -312,7 +319,8 @@ impl ExactNonbonded {
 
     /// Pair `t`: atoms, flag and parameters. MMFF: `R*`, well depth and scaled
     /// charge product (each 0 if the pair lacks that part; `R*` is then 1),
-    /// flag = distance-dependent dielectric. UFF: `x_ij`, well depth, cutoff.
+    /// flag = distance-dependent dielectric. UFF: `x_ij`, well depth, cutoff
+    /// (see [`ExactNonbonded::charge_product`] for GAFF).
     pub(crate) fn pair_at(&self, t: usize) -> (u32, u32, bool, [f64; 3]) {
         let (p, fl) = (self.p[t] as usize, self.flags[t]);
         let q = match &*self.params {
@@ -334,6 +342,11 @@ impl ExactNonbonded {
             ParamTable::Empty => [1.0, 0.0, 0.0],
         };
         (self.i[t], self.j[t], fl & F_DIST != 0, q)
+    }
+
+    /// Coulomb energy times distance of pair `t` (GAFF).
+    pub(crate) fn charge_product(&self, t: usize) -> f64 {
+        self.ct.get(t).copied().unwrap_or(0.0)
     }
 
     /// Number of pairs ([`ExactNonbonded::pair_at`]).
@@ -407,12 +420,12 @@ impl ExactNonbonded {
 
     /// Safety: see [`Self::eval_rows`].
     #[inline(always)]
-    unsafe fn uff_block<L: Lane, const G: bool>(
+    unsafe fn uff_block<L: Lane, const G: bool, const Q: bool>(
         &self,
         pos: &[f64],
         grad: &mut [f64],
         t: usize,
-    ) -> L {
+    ) -> (L, L) {
         let ParamTable::Uff(tab) = &*self.params else {
             unreachable!()
         };
@@ -428,11 +441,23 @@ impl ExactNonbonded {
         let r3 = r * r * r;
         let r6 = r3 * r3;
         let r12 = r6 * r6;
-        let e = L::select(in_r & posd, d_ * (r12 - r6 * 2.0), L::splat(0.0));
+        let z = L::splat(0.0);
+        let e = L::select(in_r & posd, d_ * (r12 - r6 * 2.0), z);
+        // Coulomb energy
+        let ee = if Q {
+            let qq = L::from_fn(|k| unsafe { *self.ct.get_unchecked(t + k) });
+            L::select(posd, qq / dist, z)
+        } else {
+            z
+        };
         if G {
-            let pre = g(3) * (r6 * r - r12 * r);
-            let z = L::splat(0.0);
-            let h = L::splat(100.0);
+            let mut pre = g(3) * (r6 * r - r12 * r);
+            let mut h = L::splat(100.0);
+            if Q {
+                pre = pre - ee / dist;
+                // coincident atoms: only the van der Waals part pushes
+                h = L::select(d_.gt(0.0), h, z);
+            }
             let dg: P<L> = [
                 L::select(in_r, L::select(posd, pre * d[0] / dist, h), z),
                 L::select(in_r, L::select(posd, pre * d[1] / dist, h), z),
@@ -440,7 +465,7 @@ impl ExactNonbonded {
             ];
             unsafe { self.scatter_pairs(grad, t, dg) };
         }
-        e
+        (e, ee)
     }
 
     /// Safety: see [`Self::eval_rows`].
@@ -544,62 +569,47 @@ impl ExactNonbonded {
                 self.row_start[rows.end] as usize,
             )
         };
-        let mut t = s;
+        // Absent parts are 0.0; a running sum that starts at +0.0 can never be
+        // -0.0, so adding them is bitwise neutral.
+        macro_rules! run {
+            ($block:ident $(, $q:literal)?) => {{
+                let mut t = s;
+                while t + L::N <= e {
+                    let (v, el) = unsafe { self.$block::<L, G $(, $q)?>(pos, grad, t) };
+                    if E {
+                        v.write(&mut lv);
+                        el.write(&mut le);
+                        for k in 0..L::N {
+                            *acc += lv[k];
+                            *acc += le[k];
+                            if SPLIT {
+                                ev += lv[k];
+                                ee += le[k];
+                            }
+                        }
+                    }
+                    t += L::N;
+                }
+                while t < e {
+                    let (v, el) = unsafe { self.$block::<f64, G $(, $q)?>(pos, grad, t) };
+                    if E {
+                        *acc += v;
+                        *acc += el;
+                        if SPLIT {
+                            ev += v;
+                            ee += el;
+                        }
+                    }
+                    t += 1;
+                }
+            }};
+        }
         if self.mmff {
-            // Absent parts are 0.0; a running sum that starts at +0.0 can
-            // never be -0.0, so adding them is bitwise neutral.
-            while t + L::N <= e {
-                let (v, el) = unsafe { self.mmff_block::<L, G>(pos, grad, t) };
-                if E {
-                    v.write(&mut lv);
-                    el.write(&mut le);
-                    for k in 0..L::N {
-                        *acc += lv[k];
-                        *acc += le[k];
-                        if SPLIT {
-                            ev += lv[k];
-                            ee += le[k];
-                        }
-                    }
-                }
-                t += L::N;
-            }
-            while t < e {
-                let (v, el) = unsafe { self.mmff_block::<f64, G>(pos, grad, t) };
-                if E {
-                    *acc += v;
-                    *acc += el;
-                    if SPLIT {
-                        ev += v;
-                        ee += el;
-                    }
-                }
-                t += 1;
-            }
+            run!(mmff_block);
+        } else if self.ct.is_empty() {
+            run!(uff_block, false);
         } else {
-            while t + L::N <= e {
-                let v = unsafe { self.uff_block::<L, G>(pos, grad, t) };
-                if E {
-                    v.write(&mut lv);
-                    for x in &lv[..L::N] {
-                        *acc += *x;
-                        if SPLIT {
-                            ev += *x;
-                        }
-                    }
-                }
-                t += L::N;
-            }
-            while t < e {
-                let x = unsafe { self.uff_block::<f64, G>(pos, grad, t) };
-                if E {
-                    *acc += x;
-                    if SPLIT {
-                        ev += x;
-                    }
-                }
-                t += 1;
-            }
+            run!(uff_block, true);
         }
         (ev, ee)
     }
@@ -805,20 +815,78 @@ pub struct PairCollector {
     pairs: Vec<Pair>,
     table: ParamTable,
     keys: HashMap<[u64; 3], u32>,
+    /// Key and number of the last pair: neighbours in the list often agree.
+    last: Option<([u64; 3], u32)>,
+    /// Coulomb terms (GAFF) in the order of the contribs.
+    charges: Vec<(u32, u32, f64)>,
 }
 
 impl PairCollector {
     pub fn is_empty(&self) -> bool {
-        self.mmff.is_none()
+        self.mmff.is_none() && self.charges.is_empty()
+    }
+
+    /// Adds a GAFF `CoulombContrib`. Returns `false` if this collector already
+    /// holds MMFF pairs.
+    pub fn add_coulomb(&mut self, c: &crate::ff::gaff::CoulombContrib) -> bool {
+        if self.mmff == Some(true) {
+            return false;
+        }
+        self.charges.push((c.idx1 as u32, c.idx2 as u32, c.qq));
+        true
+    }
+
+    /// Merges the Coulomb terms into the Lennard-Jones pairs (`self.pairs`
+    /// and the charges sorted by first and second atom).
+    fn merge_charges(&mut self) {
+        if self.mmff.is_none() {
+            self.mmff = Some(false);
+            self.table = ParamTable::new_uff();
+        }
+        let none = [1.0f64, 0.0, f64::INFINITY];
+        let p = self.key_index(none.map(f64::to_bits), |t| t.push_uff(1.0, 0.0, none[2]));
+        let vdw = std::mem::take(&mut self.pairs);
+        let ele = std::mem::take(&mut self.charges);
+        self.pairs.reserve_exact(vdw.len().max(ele.len()));
+        let (mut v, mut e) = (vdw.into_iter().peekable(), ele.into_iter().peekable());
+        loop {
+            let order = match (v.peek(), e.peek()) {
+                (Some(a), Some(b)) => (a.i, a.j).cmp(&(b.0, b.1)),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => break,
+            };
+            let mut pair = if order.is_le() { v.next() } else { None };
+            if order.is_ge() {
+                if let Some((i, j, ct)) = e.next() {
+                    let q = pair.get_or_insert(Pair {
+                        i,
+                        j,
+                        p,
+                        flags: 0,
+                        ct: 0.0,
+                    });
+                    q.flags |= F_ELE;
+                    q.ct = ct;
+                }
+            }
+            self.pairs.extend(pair);
+        }
     }
 
     fn key_index(&mut self, key: [u64; 3], push: impl FnOnce(&mut ParamTable)) -> u32 {
-        if let Some(&k) = self.keys.get(&key) {
-            return k;
+        if let Some((last, k)) = self.last {
+            if last == key {
+                return k;
+            }
         }
-        let k = self.keys.len() as u32;
-        push(&mut self.table);
-        self.keys.insert(key, k);
+        let k = self.keys.get(&key).copied().unwrap_or_else(|| {
+            let k = self.keys.len() as u32;
+            push(&mut self.table);
+            self.keys.insert(key, k);
+            k
+        });
+        self.last = Some((key, k));
         k
     }
 
@@ -888,8 +956,16 @@ impl PairCollector {
 
     /// Builds the backend (pairs stably grouped by their first atom).
     pub fn finish(mut self, n_atoms: usize, grain: usize, simd: bool) -> ExactNonbonded {
-        self.pairs.sort_by_key(|p| p.i);
-        let mut arrays = PairArrays::with_capacity(self.mmff == Some(true), self.pairs.len());
+        let charged = !self.charges.is_empty();
+        if charged {
+            self.pairs.sort_by_key(|p| (p.i, p.j));
+            self.charges.sort_by_key(|c| (c.0, c.1));
+            self.merge_charges();
+        } else {
+            self.pairs.sort_by_key(|p| p.i);
+        }
+        let mmff = self.mmff == Some(true);
+        let mut arrays = PairArrays::with_capacity(mmff, mmff || charged, self.pairs.len());
         for pr in std::mem::take(&mut self.pairs) {
             arrays.push(pr);
         }
@@ -1206,10 +1282,8 @@ impl NbTemplate {
         // molecule select similar numbers): usually no regrowth and little
         // unused capacity
         let hint = self.pair_hint.0.load(Ordering::Relaxed);
-        let mut out = PairArrays::with_capacity(
-            matches!(self.rule, NbRule::Mmff { .. }),
-            hint + hint / 64 + 8,
-        );
+        let mmff = matches!(self.rule, NbRule::Mmff { .. });
+        let mut out = PairArrays::with_capacity(mmff, mmff, hint + hint / 64 + 8);
         let mut mark = vec![u32::MAX; n];
         let mut relv = vec![0u8; n];
         let set_rel = |i: usize, mark: &mut [u32], relv: &mut [u8]| {

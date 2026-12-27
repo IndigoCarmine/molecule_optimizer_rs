@@ -5,7 +5,9 @@ use molecule_optimizer_rs::Molecule;
 use molecule_optimizer_rs::calc::assembly::combine_molecules;
 use molecule_optimizer_rs::fast::aggregate::{AggregateOptions, minimize_aggregate};
 use molecule_optimizer_rs::fast::{FastBuilder, FastForceField, FastOptions};
-use molecule_optimizer_rs::ff::mmff::MmffBuilder;
+use molecule_optimizer_rs::ff::gaff::{GaffBuilder, GaffVariant};
+use molecule_optimizer_rs::ff::mmff::{MmffBuilder, MmffMolProperties, MmffVariant};
+use molecule_optimizer_rs::ff::uff::UffBuilder;
 use molecule_optimizer_rs::ff::{Constraint, ForceField};
 use molecule_optimizer_rs::io;
 use molecule_optimizer_rs::optim::{MinimizeOptions, NoObserver, minimize_with};
@@ -43,21 +45,46 @@ fn largest_gradient(ff: &FastForceField, x: &[f64]) -> f64 {
 }
 
 #[test]
-fn reaches_minima() {
+fn reaches_minima_mmff() {
     let mol = droplet(18);
-    let ff = builder().build_fast(&mol, &[]).unwrap();
+    reaches_minima(&mol, &builder().build_fast(&mol, &[]).unwrap());
+}
+
+#[test]
+fn reaches_minima_uff() {
+    let mol = droplet(18);
+    let b = UffBuilder {
+        ignore_interfrag_interactions: false,
+        ..Default::default()
+    };
+    let b = FastBuilder::new(b, FastOptions::exact());
+    reaches_minima(&mol, &b.build_fast(&mol, &[]).unwrap());
+}
+
+#[test]
+fn reaches_minima_gaff() {
+    let mol = droplet(18);
+    let q = MmffMolProperties::new(&mol, MmffVariant::Mmff94).unwrap();
+    for v in [GaffVariant::Gaff, GaffVariant::Gaff2] {
+        let b = GaffBuilder::new(v).with_charges(q.partial_charges().to_vec());
+        let b = FastBuilder::new(b, FastOptions::exact());
+        reaches_minima(&mol, &b.build_fast(&mol, &[]).unwrap());
+    }
+}
+
+fn reaches_minima(mol: &Molecule, ff: &FastForceField) {
     let start = mol.flat_coords();
     let mut x = start.clone();
     let opts = MinimizeOptions {
         max_iters: 20_000,
         ..Default::default()
     };
-    let usual = minimize_with(&ff, &mut x, &opts, false, &mut NoObserver);
+    let usual = minimize_with(ff, &mut x, &opts, false, &mut NoObserver);
     let e0 = ff.energy(&start);
     let check = |x: &[f64], r: molecule_optimizer_rs::fast::aggregate::AggregateResult| {
         assert!(r.converged, "{r:?}");
         assert_eq!(r.energy, ff.energy(x));
-        assert_eq!(r.grad_max, largest_gradient(&ff, x));
+        assert_eq!(r.grad_max, largest_gradient(ff, x));
         assert!(r.grad_max <= 0.01);
         // another minimum perhaps, but one as good
         let gain = (e0 - r.energy) / (e0 - usual.energy);
@@ -65,7 +92,7 @@ fn reaches_minima() {
         assert!(r.iterations < usual.iterations);
     };
     let mut x = start.clone();
-    let r = minimize_aggregate(&ff, &mut x, &AggregateOptions::default()).unwrap();
+    let r = minimize_aggregate(ff, &mut x, &AggregateOptions::default()).unwrap();
     check(&x, r);
     #[cfg(feature = "gpu")]
     {
@@ -76,7 +103,7 @@ fn reaches_minima() {
         let gpu = GpuMinimizer::new(&ctx);
         let run = |start: &[f64], opts: &AggregateOptions| {
             let mut x = start.to_vec();
-            let r = gpu.minimize_aggregate(&ff, &mut x, opts).unwrap();
+            let r = gpu.minimize_aggregate(ff, &mut x, opts).unwrap();
             (x, r)
         };
         let (x, r) = run(&start, &AggregateOptions::default());

@@ -353,6 +353,53 @@ fn mmff_energy_gradient_breakdown() {
     }
 }
 
+/// GAFF, whose Lennard-Jones and Coulomb terms share one pair list.
+#[test]
+fn gaff_energy_gradient_breakdown() {
+    use molecule_optimizer_rs::ff::gaff::{GaffBuilder, GaffVariant};
+    let mut n = 0;
+    for (name, mol) in mmff_mols("MMFF94_dative.sdf") {
+        let q: Vec<f64> = (0..mol.num_atoms())
+            .map(|i| [0.31, -0.22, 0.0, -0.17][i % 4])
+            .collect();
+        for v in [GaffVariant::Gaff, GaffVariant::Gaff2] {
+            let plain = GaffBuilder::new(v);
+            let mut none = plain.clone().with_charges(q.clone());
+            none.scale14_vdw = 0.0; // 1-4 pairs with a charge part only
+            let all = [plain.clone().with_charges(q.clone()), none, plain];
+            for b in all {
+                let Ok(r) = b.build(&mol, &[]) else { continue };
+                n += 1;
+                let x = mol.flat_coords();
+                let mut gr = vec![0.0; x.len()];
+                let er = r.energy_grad(&x, &mut gr);
+                let scale = gr.iter().fold(1.0f64, |m, v| m.max(v.abs()));
+                for simd in [false, true] {
+                    let mut o = FastOptions::exact();
+                    o.simd = simd;
+                    let f = fast_of(&b, o).build_fast(&mol, &[]).unwrap();
+                    let mut g = vec![0.0; x.len()];
+                    let e = f.energy_grad(&x, &mut g);
+                    assert!(
+                        (e - er).abs() < 1e-10 * er.abs().max(1.0),
+                        "{name} {e} {er}"
+                    );
+                    assert_eq!(f.energy(&x), e, "{name}");
+                    for (a, b) in g.iter().zip(&gr) {
+                        assert!((a - b).abs() < 1e-11 * scale, "{name} {a} {b}");
+                    }
+                    let (p, q) = (f.energy_breakdown(&x), r.energy_breakdown(&x));
+                    for (label, v) in &q {
+                        let w = p.iter().find(|(l, _)| l == label).map_or(0.0, |t| t.1);
+                        assert!((v - w).abs() < 1e-9 * v.abs().max(1.0), "{name} {label}");
+                    }
+                }
+            }
+        }
+    }
+    assert!(n > 1000, "{n}");
+}
+
 #[test]
 fn constraints_and_fixed_points() {
     let mol = paracetamol();

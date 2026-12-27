@@ -147,9 +147,9 @@ GAFF2 with charges:
 
 | Structures | Average atoms | CPU | GPU | |
 |---|---|---|---|---|
-| 3,160 | 16 | 100 ms | 15 ms | 6.9x |
-| 4,000 | 39 | 1027 ms | 190 ms | 5.4x |
-| 960 | 67 | 990 ms | 301 ms | 3.3x |
+| 3,160 | 16 | 89 ms | 13 ms | 6.7x |
+| 4,000 | 39 | 845 ms | 190 ms | 4.5x |
+| 960 | 67 | 828 ms | 260 ms | 3.2x |
 
 The GPU works in `f32` and takes another path than the CPU minimizers: some structures end in another minimum, higher or lower (4 to 8 % in tests on the benchmark molecules, more for large flexible ones). For RDKit's result, use the CPU. Constraints, fixed atoms and custom terms are not supported by `GpuMinimizer`.
 
@@ -181,6 +181,8 @@ A droplet has very many minima, and each method ends in another one. A single fa
 | 667 water | -7813.3 ± 3.3 | -7813.4 ± 2.1 | -7821.5 ± 2.1 |
 | 167 benzene | 1628.7 ± 1.2 | 1624.5 ± 0.7 | 1622.7 ± 0.6 |
 | 61 ibuprofen | 638.8 ± 2.6 | 646.3 ± 2.8 | 637.3 ± 2.3 |
+
+The other force fields take about as long on the GPU: 0.08 to 0.13 s with UFF (0.24 s for water, whose UFF has no charges and many soft contacts), 0.08 to 0.15 s with GAFF and GAFF2 with charges. Water needs GAFF 1.81 here: the GAFF2 files have no complete water parameters, and molecules without van der Waals terms collapse onto each other with any minimizer (check `GaffAssignment::is_complete`).
 
 UFF, MMFF and GAFF without constraints or custom terms are supported. The CPU takes over above 30,000 atoms and for systems with more than 65,000 different kinds of atom pairs, such as a large molecule in which every atom has its own charge.
 

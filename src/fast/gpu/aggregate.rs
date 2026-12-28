@@ -11,7 +11,9 @@
 //! as integers. The CPU finishes the structure in `f64`.
 
 use super::GpuContext;
-use super::minimize::{Form, GpuMinimizer, NEW, NKIND, TERMS, Tables, u, upload};
+use super::minimize::{
+    Form, GpuMinimizer, Layout, NEW, Tables, layout_consts, restore_fixed, terms, u, upload,
+};
 use super::util::{self, Bind, Const};
 use crate::error::Result;
 use crate::fast::FastForceField;
@@ -138,31 +140,31 @@ pub(super) struct Stages {
     pipes: [Vec<wgpu::ComputePipeline>; 2],
 }
 
-fn stages(ctx: &GpuContext, form: Form) -> Stages {
+fn stages(ctx: &GpuContext, terms_of: &Layout) -> Stages {
     let mut kinds = [Bind::ReadWrite; 9];
     kinds[0] = Bind::Uniform;
     kinds[1] = Bind::Read;
     kinds[2] = Bind::Read;
     let layout = util::seq_layout(ctx, "aggregate", &kinds);
+    let terms = terms(terms_of);
     let pipes = [false, true].map(|all| {
-        let h = util::header(&[
+        let mut consts = vec![
             ("M", Const::U(M as u32)),
             ("MM", Const::U((M * M) as u32)),
             ("SLICE", Const::U(SLICE as u32)),
             ("SPLIT", Const::U(SPLIT as u32)),
             ("NEAR_SPLIT", Const::U(NEAR_SPLIT as u32)),
-            ("NKIND", Const::U(NKIND as u32)),
             ("ALL", Const::B(all)),
-            ("MMFF", Const::B(form == Form::Mmff)),
-            ("GAFF", Const::B(form == Form::Gaff)),
             ("NEW", Const::U(NEW)),
             ("RUNNING", Const::U(RUNNING)),
             ("CONVERGED", Const::U(CONVERGED)),
             ("MAX_ITERS", Const::U(3)),
             ("WAITING", Const::U(WAITING)),
             ("STALLED", Const::U(STALLED)),
-        ]);
-        let m = util::module(ctx, "aggregate", &[&h, SHADER, TERMS]);
+        ];
+        consts.extend(layout_consts(terms_of));
+        let h = util::header(&consts);
+        let m = util::module(ctx, "aggregate", &[&h, SHADER, &terms]);
         NAMES
             .iter()
             .map(|e| util::pipeline(ctx, e, &m, e, &layout))
@@ -269,7 +271,7 @@ fn system(blocks: &Blocks) -> Option<System> {
     let n = blocks.place.len();
     let stride = n.next_multiple_of(2);
     let mut t = Tables::default();
-    let (packed, _) = t.pack_terms(&blocks.src, blocks.form);
+    let (packed, _) = t.pack_terms(&blocks.src, &blocks.layout);
     let hdr = packed.hdr as usize;
     let inc = t.idx[hdr + 1];
     let place = u(t.idx.len());
@@ -297,7 +299,7 @@ fn system(blocks: &Blocks) -> Option<System> {
         .collect();
     let nentries: usize = blocks.atoms.iter().map(|a| a.len() * a.len()).sum();
     // counting first, then filling
-    let kinds = blocks.src.kinds(blocks.form);
+    let kinds = blocks.src.kinds(&blocks.layout);
     let nterms = kinds.iter().map(|k| k.0[0].len()).sum();
     let visit = |f: &mut dyn FnMut(usize, usize, usize)| {
         let mut slot = 0;
@@ -310,11 +312,13 @@ fn system(blocks: &Blocks) -> Option<System> {
             }
             for t in 0..atoms[0].len() {
                 for (p, a) in atoms.iter().enumerate() {
-                    let a = blocks.place[a[t] as usize];
+                    let i = a[t];
+                    let a = blocks.place[i as usize];
                     let row = start[a.0] + a.1 * blocks.atoms[a.0].len();
                     for (q, b) in atoms.iter().enumerate() {
-                        let b = blocks.place[b[t] as usize];
-                        if a.0 == b.0 {
+                        let j = b[t];
+                        let b = blocks.place[j as usize];
+                        if a.0 == b.0 && blocks.in_blocks(kind, [p, q], [i, j]) {
                             f(row + b.1, slot + p, slot + q);
                         }
                     }
@@ -405,6 +409,8 @@ struct Device {
     ctx: GpuContext,
     stages: Stages,
     params: ParamsGpu,
+    /// Origin of the positions; `None`: their centroid.
+    anchor: Option<[f64; 3]>,
     nterms: usize,
     nentries: usize,
     /// Descents side by side.
@@ -465,12 +471,14 @@ impl<'a> Aggregate<'a> {
             }
             return;
         };
-        // label, longest step, iterations and evaluations before the GPU
-        type Lane<T> = Option<(T, f64, (usize, usize))>;
+        // label, longest step, iterations and evaluations before the GPU,
+        // and the start if atoms are fixed
+        type Lane<T> = Option<(T, f64, (usize, usize), Vec<f64>)>;
         let mut lanes: Vec<Lane<T>> = (0..device.lanes).map(|_| None).collect();
         device.run(opts, false, &mut |lane, done| {
-            let mut result = done.map(|(h, x, _)| {
-                let (label, max_step, before) = lanes[lane].take().expect("lane in use");
+            let mut result = done.map(|(h, mut x, _)| {
+                let (label, max_step, before, start) = lanes[lane].take().expect("lane in use");
+                restore_fixed(self.ff, &mut x, &start);
                 let made = (h.iter as usize, before.1 + h.evals as usize);
                 finish((label, x, max_step), made)
             });
@@ -493,7 +501,12 @@ impl<'a> Aggregate<'a> {
                     result = Some(finish((label, x, max_step), before));
                     continue;
                 }
-                lanes[lane] = Some((label, max_step, before));
+                let start = if self.ff.fixed_points().is_empty() {
+                    Vec::new()
+                } else {
+                    x.clone()
+                };
+                lanes[lane] = Some((label, max_step, before, start));
                 return Some((x, max_step, before.0));
             }
         });
@@ -525,7 +538,8 @@ impl GpuMinimizer {
     /// atoms, more than 65,000 different kinds of atom pairs (a large
     /// molecule in which every atom has its own charge) or too little GPU
     /// memory. [`AggregateOptions::memory`] is always 7 on the GPU.
-    /// The attempts run side by side.
+    /// The attempts run side by side. Constraints, fixed atoms and
+    /// [custom torsions](crate::ff::custom::CustomTorsion) are supported.
     ///
     /// ```no_run
     /// use molecule_optimizer_rs::fast::aggregate::AggregateOptions;
@@ -576,12 +590,8 @@ impl Device {
         sys.params.lists = u(lanes * sys.blk);
         sys.params.lanes = u(lanes);
         sys.params.kinds = u(lanes * n * NVEC);
-        let stages = {
-            let mut p = gpu.agg_pipes.lock().unwrap_or_else(|e| e.into_inner());
-            p[blocks.form as usize]
-                .get_or_insert_with(|| stages(ctx, blocks.form))
-                .clone()
-        };
+        let layout = &blocks.layout;
+        let stages = gpu.agg_pipes.get(layout, || stages(ctx, layout));
         let uniform = util::uniform(ctx, "aggregate params", size_of::<ParamsGpu>());
         let idx = upload(ctx, "aggregate idx", &sys.tables.idx);
         let par = upload(ctx, "aggregate par", &sys.tables.par);
@@ -616,6 +626,7 @@ impl Device {
             ctx: ctx.clone(),
             stages,
             params: sys.params,
+            anchor: blocks.src.anchor,
             nterms: sys.nterms,
             nentries: sys.nentries,
             lanes,
@@ -691,10 +702,13 @@ impl Device {
         (pos, max_step, iter): &(Vec<f64>, f64, usize),
     ) -> ([f64; 3], f64) {
         let n = pos.len() / 3;
-        let mut center = [0.0; 3];
-        for a in pos.as_chunks::<3>().0 {
-            (0..3).for_each(|d| center[d] += a[d] / n as f64);
-        }
+        let center = self.anchor.unwrap_or_else(|| {
+            let mut c = [0.0; 3];
+            for a in pos.as_chunks::<3>().0 {
+                (0..3).for_each(|d| c[d] += a[d] / n as f64);
+            }
+            c
+        });
         // fixed point: differences between any two atoms fit, with 8 Å of
         // room around the system
         let reach = pos
@@ -829,6 +843,7 @@ fn grid(groups: usize) -> [u32; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fast::source::test_terms::{constraints, torsions};
     use crate::fast::{FastBuilder, FastOptions};
     use crate::ff::ForceFieldBuilder;
     use crate::ff::gaff::{GaffBuilder, GaffVariant};
@@ -871,8 +886,17 @@ mod tests {
     }
 
     fn check<B: ForceFieldBuilder + 'static>(gpu: &GpuMinimizer, mol: &Molecule, builder: B) {
+        check_with(gpu, mol, builder, &[]);
+    }
+
+    fn check_with<B: ForceFieldBuilder + 'static>(
+        gpu: &GpuMinimizer,
+        mol: &Molecule,
+        builder: B,
+        constraints: &[crate::ff::Constraint],
+    ) {
         let ff = FastBuilder::new(builder, FastOptions::exact())
-            .build_fast(mol, &[])
+            .build_fast(mol, constraints)
             .unwrap();
         let opts = AggregateOptions::default();
         let mut x = mol.flat_coords();
@@ -901,12 +925,16 @@ mod tests {
             }
         }
         // both ways to a minimum
+        let start = x.clone();
         let mut y = x.clone();
         let c = aggregate::minimize_aggregate(&ff, &mut x, &opts).unwrap();
         let g = gpu.minimize_aggregate(&ff, &mut y, &opts).unwrap();
         assert!(c.converged && g.converged, "{c:?} {g:?}");
         assert_eq!(g.energy, ff.energy(&y));
         assert!(g.energy < e - 0.8 * (e - c.energy), "{e} {c:?} {g:?}");
+        for &i in ff.fixed_points() {
+            assert_eq!(y[3 * i..3 * i + 3], start[3 * i..3 * i + 3]);
+        }
     }
 
     /// The inverse blocks of the shader against those of the CPU.
@@ -932,12 +960,24 @@ mod tests {
             .map(|i| [0.31, -0.22, 0.08, -0.17][i % 4])
             .collect();
         blocks(&gpu, &mol, GaffBuilder::default().with_charges(q));
+        let c = constraints(&mol);
+        blocks_with(&gpu, &mol, torsions(&mol, MmffBuilder::default()), &c);
+        blocks_with(&gpu, &mol, torsions(&mol, UffBuilder::default()), &c);
     }
 
     fn blocks(gpu: &GpuMinimizer, mol: &Molecule, b: impl ForceFieldBuilder + 'static) {
+        blocks_with(gpu, mol, b, &[]);
+    }
+
+    fn blocks_with(
+        gpu: &GpuMinimizer,
+        mol: &Molecule,
+        b: impl ForceFieldBuilder + 'static,
+        constraints: &[crate::ff::Constraint],
+    ) {
         let ctx = &gpu.ctx;
         let ff = FastBuilder::new(b, FastOptions::exact())
-            .build_fast(mol, &[])
+            .build_fast(mol, constraints)
             .unwrap();
         let a = Aggregate::new(gpu, &ff, 1).unwrap();
         let x = mol.flat_coords();
@@ -964,6 +1004,20 @@ mod tests {
             }
             at += h.len();
         }
+    }
+
+    #[test]
+    fn extra_terms_match_cpu() {
+        let Ok(ctx) = GpuContext::new_blocking() else {
+            eprintln!("note: skipping GPU test: no adapter");
+            return;
+        };
+        let gpu = GpuMinimizer::new(&ctx);
+        let mol = aggregate();
+        let c = constraints(&mol);
+        check_with(&gpu, &mol, torsions(&mol, MmffBuilder::default()), &c);
+        check_with(&gpu, &mol, torsions(&mol, UffBuilder::default()), &c);
+        check_with(&gpu, &mol, torsions(&mol, GaffBuilder::default()), &c);
     }
 
     #[test]

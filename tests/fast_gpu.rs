@@ -16,6 +16,7 @@ use molecule_optimizer_rs::fast::gpu::{
 use molecule_optimizer_rs::fast::{
     ApproxOptions, Electrostatics, FastBuilder, FastOptions, VdwModifier,
 };
+use molecule_optimizer_rs::ff::custom::{CustomBond, CustomTorsion, WithCustomTerms};
 use molecule_optimizer_rs::ff::gaff::{GaffBuilder, GaffVariant};
 use molecule_optimizer_rs::ff::mmff::{
     DielectricModel, MmffBuilder, MmffMolProperties, MmffVariant,
@@ -917,10 +918,16 @@ fn gpu_minimizer_limits_and_errors() {
         assert!(!r.converged && r.iterations == 3);
         assert!(r.energy < ff.energy(&p));
     }
-    // wrong length, constraints, other force field kind
+    // wrong length, custom bond, other force field kind
     assert!(gpu.minimize(&[(&ff, &p[3..])], &opts).is_err());
-    let fixed = fb.build_fast(&mol, &[Constraint::Fixed { i: 0 }]).unwrap();
-    assert!(gpu.minimize(&[(&fixed, &p)], &opts).is_err());
+    let bond = CustomBond::new("spring", "k*(r - 1)^2", &["k"]).term(0, 1, &[1.0]);
+    let bond = WithCustomTerms::new(MmffBuilder::default())
+        .with(bond)
+        .unwrap();
+    let bond = FastBuilder::new(bond, FastOptions::exact());
+    let bond = bond.build_fast(&mol, &[]).unwrap();
+    let e = gpu.minimize(&[(&bond, &p)], &opts).unwrap_err();
+    assert!(e.to_string().contains("Custom:spring"), "{e}");
     let uff = FastBuilder::new(UffBuilder::default(), FastOptions::exact());
     let uff = uff.build_fast(&mol, &[]).unwrap();
     assert!(gpu.minimize(&[(&ff, &p), (&uff, &p)], &opts).is_err());
@@ -940,6 +947,152 @@ fn gpu_minimizer_limits_and_errors() {
             .unwrap()
         {
             assert!(r.converged);
+        }
+    }
+}
+
+/// Butane with its carbon chain (atoms 0-3), at `shift`.
+fn butane(shift: f64) -> (Molecule, [usize; 4]) {
+    let mut mol = molecule_optimizer_rs::io::read_file(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/examples/data/butane.mol"
+    ))
+    .unwrap()
+    .remove(0);
+    let x: Vec<f64> = mol.flat_coords().iter().map(|x| x + shift).collect();
+    mol.set_flat_coords(&x);
+    let c: Vec<usize> = (0..mol.num_atoms())
+        .filter(|&i| mol.atom(i).atomic_num == 6)
+        .collect();
+    let ends: Vec<usize> = (c.iter().copied())
+        .filter(|&i| mol.neighbors(i).filter(|j| c.contains(j)).count() == 1)
+        .collect();
+    let next = |i: usize| mol.neighbors(i).find(|j| c.contains(j)).unwrap();
+    let chain = [ends[0], next(ends[0]), next(ends[1]), ends[1]];
+    (mol, chain)
+}
+
+fn dihedral_deg(x: &[f64], [i, j, k, l]: [usize; 4]) -> f64 {
+    let p = |a: usize| [x[3 * a], x[3 * a + 1], x[3 * a + 2]];
+    molecule_optimizer_rs::core::geometry::dihedral(p(i), p(j), p(k), p(l)).to_degrees()
+}
+
+/// Many slightly different starts; the atoms in `rest` are not displaced.
+fn shaken(p: &[f64], count: usize, rest: &[usize]) -> Vec<Vec<f64>> {
+    let mut rng = ChaCha8Rng::seed_from_u64(3);
+    (0..count)
+        .map(|_| {
+            (p.iter().enumerate())
+                .map(|(i, x)| {
+                    let d: f64 = rng.gen_range(-0.05..0.05);
+                    if rest.contains(&(i / 3)) { *x } else { x + d }
+                })
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn gpu_minimizer_constraints() {
+    let gpu = GpuMinimizer::new(gpu_or_skip!());
+    // far from the origin, where only relative coordinates fit f32
+    let (mol, [i, j, k, l]) = butane(500.0);
+    let p = mol.flat_coords();
+    let place = [p[3 * i] + 0.7, p[3 * i + 1] - 0.4, p[3 * i + 2] + 0.2];
+    let fb = FastBuilder::new(MmffBuilder::default(), FastOptions::exact());
+    let ff = fb
+        .build_fast(
+            &mol,
+            &[
+                Constraint::dihedral(i, j, k, l, 95.0, 1.0),
+                Constraint::Position {
+                    i,
+                    pos: Some(place),
+                    max_displ: 0.0,
+                    k: 500.0,
+                },
+            ],
+        )
+        .unwrap();
+    // with a force field without extra terms in the same call
+    let plain = fb.build_fast(&mol, &[]).unwrap();
+    let starts = shaken(&p, 60, &[]);
+    let mut sys: Vec<_> = starts.iter().map(|x| (&ff, &x[..])).collect();
+    sys.extend(starts.iter().map(|x| (&plain, &x[..])));
+    let opts = GpuMinimizeOptions::default();
+    let r = gpu.minimize(&sys, &opts).unwrap();
+    for (n, r) in r.iter().enumerate() {
+        assert!(r.converged && r.grad_max < 0.03, "{n}: {}", r.grad_max);
+        assert_eq!(r.energy, sys[n].0.energy(&r.coords));
+        if n < starts.len() {
+            let phi = dihedral_deg(&r.coords, [i, j, k, l]);
+            assert!((phi - 95.0).abs() < 0.5, "{phi}");
+            let d: f64 = (0..3)
+                .map(|d| (r.coords[3 * i + d] - place[d]).powi(2))
+                .sum();
+            assert!(d.sqrt() < 0.01, "{}", d.sqrt());
+        }
+    }
+    let mut q = p.clone();
+    let cpu = minimize(&ff, &mut q, &MinimizeOptions::default(), &mut NoObserver);
+    assert!(
+        (r[0].energy - cpu.energy).abs() < 0.01,
+        "{} {}",
+        r[0].energy,
+        cpu.energy
+    );
+}
+
+#[test]
+fn gpu_minimizer_fixed_atoms() {
+    let gpu = GpuMinimizer::new(gpu_or_skip!());
+    let (mol, chain) = butane(0.123456789);
+    let fixed = [chain[0], chain[3], 7];
+    let c = fixed.map(|i| Constraint::Fixed { i });
+    let p = mol.flat_coords();
+    let starts = shaken(&p, 60, &fixed);
+    let run = |ff: &molecule_optimizer_rs::fast::FastForceField| {
+        let sys: Vec<_> = starts.iter().map(|x| (ff, &x[..])).collect();
+        let r = gpu.minimize(&sys, &GpuMinimizeOptions::default()).unwrap();
+        for r in r {
+            assert!(r.converged && r.grad_max < 0.03, "{}", r.grad_max);
+            for i in fixed {
+                assert_eq!(r.coords[3 * i..3 * i + 3], p[3 * i..3 * i + 3]);
+            }
+        }
+    };
+    let fb = FastBuilder::new(MmffBuilder::default(), FastOptions::exact());
+    run(&fb.build_fast(&mol, &c).unwrap());
+    let fb = FastBuilder::new(UffBuilder::default(), FastOptions::exact());
+    run(&fb.build_fast(&mol, &c).unwrap());
+}
+
+#[test]
+fn gpu_minimizer_custom_torsion() {
+    let gpu = GpuMinimizer::new(gpu_or_skip!());
+    let (mol, chain) = butane(0.0);
+    let t = CustomTorsion::new("pull", "k*(1 - cos(phi - target*pi/180))", &["k"]).term(
+        chain[0],
+        chain[1],
+        chain[2],
+        chain[3],
+        &[200.0],
+    );
+    let b = WithCustomTerms::new(MmffBuilder::default())
+        .with_global("target", 170.0)
+        .with(t)
+        .unwrap();
+    let fb = FastBuilder::new(b, FastOptions::exact());
+    let ff = fb.build_fast(&mol, &[]).unwrap();
+    let starts = shaken(&mol.flat_coords(), 60, &[]);
+    let sys: Vec<_> = starts.iter().map(|x| (&ff, &x[..])).collect();
+    // a new value of a global counts from the next call
+    for target in [170.0, 140.0] {
+        fb.inner().set_global("target", target).unwrap();
+        for r in gpu.minimize(&sys, &GpuMinimizeOptions::default()).unwrap() {
+            assert!(r.converged && r.grad_max < 0.03, "{}", r.grad_max);
+            let phi = dihedral_deg(&r.coords, chain).rem_euclid(360.0);
+            assert!((phi - target).abs() < 2.0, "{phi} {target}");
         }
     }
 }

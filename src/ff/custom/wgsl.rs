@@ -39,6 +39,60 @@ fn mo_erf(x: f32) -> f32 {
 }
 ";
 
+/// Trigonometric functions and powers for [`super::Kernel::torsion_wgsl`]
+/// (`angle_of` is in `terms.wgsl`). WGSL allows errors of 2^-11 in sin and
+/// cos (none are promised beyond pi) and of 4096 ULP in the inverse
+/// functions; minimizations would not converge with these.
+#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+pub(crate) const PRECISE: &str = "
+/// Sine and cosine.
+fn mo_sincos(x: f32) -> vec2<f32> {
+    let k = round(x * 0.6366197723675814);
+    let r = ((x - k * 1.5703125) - k * 4.837512969970703e-4) - k * 7.54978995489188e-8;
+    let z = r * r;
+    let s = ((-1.9515295891e-4 * z + 8.3321608736e-3) * z - 1.6666654611e-1) * z * r + r;
+    let c = ((2.443315711809948e-5 * z - 1.388731625493765e-3) * z + 4.166664568298827e-2) * z * z
+        - 0.5 * z + 1.0;
+    switch i32(k) & 3 {
+        case 0: { return vec2<f32>(s, c); }
+        case 1: { return vec2<f32>(c, -s); }
+        case 2: { return vec2<f32>(-s, -c); }
+        default: { return vec2<f32>(-c, s); }
+    }
+}
+fn mo_sin(x: f32) -> f32 {
+    return mo_sincos(x).x;
+}
+fn mo_cos(x: f32) -> f32 {
+    return mo_sincos(x).y;
+}
+fn mo_tan(x: f32) -> f32 {
+    let v = mo_sincos(x);
+    return v.x / v.y;
+}
+fn mo_atan2(y: f32, x: f32) -> f32 {
+    let a = angle_of(abs(y), x);
+    return select(a, -a, y < 0.0);
+}
+fn mo_atan(x: f32) -> f32 {
+    return mo_atan2(x, 1.0);
+}
+fn mo_acos(x: f32) -> f32 {
+    return angle_of(sqrt(max((1.0 - x) * (1.0 + x), 0.0)), x);
+}
+fn mo_asin(x: f32) -> f32 {
+    return mo_atan2(x, sqrt(max((1.0 - x) * (1.0 + x), 0.0)));
+}
+/// Also for x <= 0, where WGSL leaves the result open.
+fn mo_pow(x: f32, y: f32) -> f32 {
+    if (y == 0.0) { return 1.0; }
+    if (x > 0.0) { return pow(x, y); }
+    if (x == 0.0 && y > 0.0) { return 0.0; }
+    let r = pow(-x, y);
+    return select(r, -r, (i32(y) & 1) == 1);
+}
+";
+
 /// WGSL `f32` literal.
 pub fn literal(v: f64) -> String {
     let f = v as f32;
@@ -68,6 +122,17 @@ pub fn emit_function(
     roots: &[Id],
     name: &str,
     inputs: &[String],
+) -> Result<String, String> {
+    emit(g, roots, name, inputs, false)
+}
+
+/// [`emit_function`], with (`precise`) the functions of [`PRECISE`].
+fn emit(
+    g: &Graph,
+    roots: &[Id],
+    name: &str,
+    inputs: &[String],
+    precise: bool,
 ) -> Result<String, String> {
     if roots.is_empty() || roots.len() > 4 {
         return Err(format!(
@@ -104,6 +169,9 @@ pub fn emit_function(
                     F1::Step => format!("select(0.0, 1.0, {a} >= 0.0)"),
                     F1::Erf => format!("mo_erf({a})"),
                     F1::Erfc => format!("mo_erfc({a})"),
+                    F1::Sin | F1::Cos | F1::Tan | F1::Asin | F1::Acos | F1::Atan if precise => {
+                        format!("mo_{}({a})", f.name())
+                    }
                     f => format!("{}({a})", f.name()),
                 }
             }
@@ -111,6 +179,8 @@ pub fn emit_function(
                 let (a, b) = (operand(a), operand(b));
                 match f {
                     F2::Add | F2::Sub | F2::Mul | F2::Div => format!("{a} {} {b}", f.name()),
+                    F2::Pow if precise => format!("mo_pow({a}, {b})"),
+                    F2::Atan2 if precise => format!("mo_atan2({a}, {b})"),
                     F2::Pow => format!("pow({a}, {b})"),
                     F2::Atan2 => format!("atan2({a}, {b})"),
                     F2::Min => format!("min({a}, {b})"),
@@ -164,6 +234,19 @@ impl super::Kernel {
         // Integer powers become shared multiplication chains.
         let (g, roots) = g.expand_powers(&roots[..1 + self.n_geom()]);
         emit_function(&g, &roots, name, &self.wgsl_input_names())
+    }
+    /// `fn custom_NAME(phi, ...) -> vec2<f32>` with energy and derivative of
+    /// a torsion term; the arguments behind `phi` are the hoisted parameters
+    /// and the globals. The same for equal expressions, whatever their names.
+    /// `None` if the expression has no value in WGSL (NaN).
+    pub(crate) fn torsion_wgsl(&self) -> Option<String> {
+        let (g, roots) = self.hoisted_graph();
+        let (g, roots) = g.expand_powers(&roots[..2]);
+        let mut inputs = vec!["phi".to_string()];
+        inputs.extend((0..self.n_hoisted() + self.n_globals()).map(|k| format!("q{k}")));
+        let code = emit(&g, &roots, "custom_NAME", &inputs, true).ok()?;
+        // WGSL does not compile an expression that is NaN
+        (!code.contains(&literal(f64::NAN))).then_some(code)
     }
     /// [`HELPERS`] followed by [`Self::to_wgsl_function`]: a self-contained
     /// WGSL module.

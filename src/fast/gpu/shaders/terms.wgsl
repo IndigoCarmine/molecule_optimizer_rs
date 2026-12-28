@@ -10,6 +10,10 @@ const PI: f32 = 3.14159265358979;
 const RAD2DEG: f32 = 57.29577951308232;
 const DEG2RAD: f32 = 0.017453292519943295;
 
+fn params_at(p: u32) -> vec3<f32> {
+    return vec3<f32>(par[p], par[p + 1u], par[p + 2u]);
+}
+
 // WGSL only guarantees atan2 / acos to 4096 ULP; this is good to ~1e-7
 fn atan01(x0: f32) -> f32 {
     var x = x0;

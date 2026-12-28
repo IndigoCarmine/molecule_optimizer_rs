@@ -7,9 +7,9 @@ use molecule_optimizer_rs::calc::{
 use molecule_optimizer_rs::core::geometry::{cross, dihedral, dist, dot, sub};
 use molecule_optimizer_rs::core::{Atom, BondOrder, Molecule};
 use molecule_optimizer_rs::fast::{FastBuilder, FastOptions};
-use molecule_optimizer_rs::ff::ForceField;
 use molecule_optimizer_rs::ff::mmff::MmffBuilder;
 use molecule_optimizer_rs::ff::uff::UffBuilder;
+use molecule_optimizer_rs::ff::{Constraint, ForceField};
 use molecule_optimizer_rs::io;
 use molecule_optimizer_rs::optim::MinimizeStatus;
 use molecule_optimizer_rs::perception::legacy_stereo::cip_ranks;
@@ -271,6 +271,102 @@ fn bad_input() {
     // no hops: the minimized start
     let r = run(&mol, quick(2, 0)).unwrap();
     assert_eq!((r.minima.len(), r.hops), (1, 0));
+}
+
+/// A fixed ring and a restrained torsion: CPU and GPU find the same.
+#[test]
+fn constrained_conformers() {
+    let mut mol = bench_set("ibuprofen");
+    let shifted: Vec<f64> = mol.flat_coords().iter().map(|x| x + 40.1).collect();
+    mol.set_flat_coords(&shifted);
+    let ring = mol.rings().atom_rings[0].clone();
+    let bond = (mol.bonds().iter())
+        .find(|b| ring.contains(&b.begin) != ring.contains(&b.end))
+        .map(|b| (b.begin, b.end))
+        .unwrap();
+    let (j, k) = if ring.contains(&bond.0) {
+        bond
+    } else {
+        (bond.1, bond.0)
+    };
+    let i = ring
+        .iter()
+        .copied()
+        .find(|&a| mol.neighbors(j).any(|b| b == a))
+        .unwrap();
+    let l = mol
+        .neighbors(k)
+        .find(|&a| a != j && mol.atom(a).atomic_num == 6)
+        .unwrap();
+    let mut constraints: Vec<_> = ring.iter().map(|&i| Constraint::Fixed { i }).collect();
+    constraints.push(Constraint::dihedral(i, j, k, l, 20.0, 1.0));
+    let opts = BasinHoppingOptions {
+        constraints,
+        ..quick(40, 15)
+    };
+    let all = search(&mol, &opts);
+    for r in &all {
+        assert!(!r.minima.is_empty() && r.accepted > 0);
+        for m in &r.minima {
+            assert!(ring.iter().all(|&a| m.coords[a] == mol.coords[a]));
+            let x = &m.coords;
+            let phi = dihedral(x[i], x[j], x[k], x[l]).to_degrees();
+            assert!((phi - 20.0).abs() < 1.0, "{phi}");
+        }
+        let (a, b) = (r.minima[0].energy, all[0].minima[0].energy);
+        assert!((a - b).abs() < 0.02, "{a} {b}");
+    }
+}
+
+/// A molecule searches its place at another one that is fixed, or tied by a
+/// position constraint, wherever that is.
+#[test]
+fn docks_to_a_fixed_molecule() {
+    let (a, b) = (bench_set("ibuprofen"), water());
+    let n = a.num_atoms();
+    let mut mol = combine_molecules(&[(b, 1), (a, 1)]);
+    let x: Vec<f64> = mol.flat_coords().iter().map(|x| x + 25.0).collect();
+    mol.set_flat_coords(&x);
+    let host = 3..3 + n;
+    let fixed = host.clone().map(|i| Constraint::Fixed { i }).collect();
+    let place = |i| Constraint::Position {
+        i,
+        pos: None,
+        max_displ: 0.0,
+        k: 50.0,
+    };
+    let heavy = |i: &usize| mol.atom(*i).atomic_num > 1;
+    let tied = host.clone().filter(heavy).map(place).collect();
+    for (rigid, constraints) in [(true, fixed), (false, tied)] {
+        let opts = BasinHoppingOptions {
+            start: HoppingStart::RandomPlacement,
+            constraints,
+            ..quick(40, 15)
+        };
+        let all = search(&mol, &opts);
+        for r in &all {
+            assert!(!r.minima.is_empty() && r.accepted > 0);
+            for m in &r.minima {
+                for i in host.clone().filter(heavy) {
+                    let d = dist(m.coords[i], mol.coords[i]);
+                    assert!(if rigid { d == 0.0 } else { d < 0.5 }, "{d}");
+                }
+            }
+            let (a, b) = (r.minima[0].energy, all[0].minima[0].energy);
+            assert!((a - b).abs() < 0.05, "{a} {b}");
+        }
+    }
+    // nothing left to move
+    let opts = BasinHoppingOptions {
+        constraints: (0..3 + n).map(|i| Constraint::Fixed { i }).collect(),
+        ..quick(2, 2)
+    };
+    assert!(basin_hopping(&mol, &mmff(), &opts).is_err());
+    let opts = BasinHoppingOptions {
+        constraints: vec![Constraint::Fixed { i: 3 + n }],
+        ..quick(2, 2)
+    };
+    assert!(basin_hopping(&mol, &mmff(), &opts).is_err());
 }
 
 #[test]

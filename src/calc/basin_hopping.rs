@@ -26,6 +26,12 @@
 //! step. The minima returned are always finished and evaluated on the CPU in
 //! `f64`.
 //!
+//! # Constraints
+//!
+//! Constraints, fixed atoms ([`BasinHoppingOptions::constraints`]) and custom
+//! torsions in the force field work on both. Structures that differ by a
+//! rotation or shift count as duplicates also when atoms are tied to a place.
+//!
 //! The temperature only steers the search. The minima are not a Boltzmann
 //! ensemble.
 
@@ -44,7 +50,7 @@ use crate::fast::{
     aggregate::{AggregateOptions, AggregateResult},
     gpu::{Aggregate, GpuMinimizer, run_chains},
 };
-use crate::ff::{ForceField, ForceFieldBuilder, Warning};
+use crate::ff::{Constraint, ForceField, ForceFieldBuilder, Warning};
 use crate::optim::{self, IterationInfo, MinimizeOptions, MinimizeStatus};
 use crate::tasks::{Engine, JobContext, JobHandle};
 use rand::{Rng, SeedableRng};
@@ -133,6 +139,12 @@ pub struct BasinHoppingOptions {
     pub seed: u64,
     pub start: HoppingStart,
     pub moves: MoveSet,
+    /// Constraints and fixed atoms, part of the force field in all
+    /// minimizations: the energies, those of the Metropolis test and of the
+    /// minima included, contain the constraint terms. No move displaces a
+    /// fixed atom, and fragments with a fixed atom or a position constraint
+    /// start at their input coordinates whatever `start` says.
+    pub constraints: Vec<Constraint>,
     /// Convergence of the minimizations within the chains: largest gradient
     /// component (kcal/mol/Å).
     pub hop_grad_tol: f64,
@@ -167,6 +179,7 @@ impl Default for BasinHoppingOptions {
             seed: 0xba51_4409,
             start: HoppingStart::Input,
             moves: MoveSet::default(),
+            constraints: Vec::new(),
             hop_grad_tol: 0.05,
             hop_max_iters: 1000,
             keep_per_chain: 8,
@@ -300,6 +313,12 @@ pub(crate) struct Moves {
     pub rings: Vec<Vec<(usize, u32)>>,
     /// Atoms of every fragment.
     pub fragments: Vec<Vec<usize>>,
+    /// Fragments that rigid moves can displace; the others, behind them, have
+    /// a fixed atom.
+    pub num_movable: usize,
+    /// There are fixed atoms or position constraints.
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    pub anchored: bool,
     /// Four atoms: the sign of (b-a)·((c-a)×(d-a)) must not change.
     pub centres: Vec<[usize; 4]>,
     /// Four atoms: the side (cis/trans) must not change.
@@ -311,6 +330,18 @@ impl Moves {
     pub fn new(mol: &Molecule, opts: &BasinHoppingOptions) -> Result<Moves> {
         let mut mol = mol.clone();
         let n = mol.num_atoms();
+        let mut fixed = vec![false; n];
+        for c in &opts.constraints {
+            if let Some(a) = c.atoms().into_iter().find(|&a| a >= n) {
+                return Err(Error::InvalidArgument(format!(
+                    "basin hopping: constraint on atom {a} of {n}"
+                )));
+            }
+            if let Constraint::Fixed { i } = *c {
+                fixed[i] = true;
+            }
+        }
+        let rests = |atoms: &[usize]| atoms.iter().any(|&a| fixed[a]);
         let ri = mol.rings().clone();
         let single_element_end = |a: usize, b: usize| {
             // methyl, ammonium, CF3, ...: a rotation changes nothing
@@ -328,8 +359,15 @@ impl Moves {
             .filter(|&(a, b)| !single_element_end(a, b) && !single_element_end(b, a))
             .filter_map(|(a, b)| {
                 let (sa, sb) = (mol.fragment_side(a, b)?, mol.fragment_side(b, a)?);
-                let mut side = if sa.len() < sb.len() { sa } else { sb };
-                side.retain(|&x| x != a && x != b);
+                let mut sides = if sa.len() < sb.len() {
+                    [sa, sb]
+                } else {
+                    [sb, sa]
+                };
+                for s in &mut sides {
+                    s.retain(|&x| x != a && x != b);
+                }
+                let side = sides.into_iter().find(|s| !rests(s))?;
                 Some(Torsion { axis: [a, b], side })
             })
             .collect();
@@ -368,7 +406,7 @@ impl Moves {
                 ri.atom_rings[r].iter().for_each(|&a| inside[a] = true);
             }
             let mut list = Vec::new();
-            for a in (0..n).filter(|&a| inside[a] && !mol.atom(a).is_aromatic) {
+            for a in (0..n).filter(|&a| inside[a] && !mol.atom(a).is_aromatic && !fixed[a]) {
                 let k = u32::try_from(a).unwrap();
                 list.push((a, k));
                 // the substituents, however large, follow their ring atom
@@ -384,10 +422,15 @@ impl Moves {
                     }
                 }
             }
-            rings.push(list);
+            list.retain(|&(a, _)| !fixed[a]);
+            if !list.is_empty() {
+                rings.push(list);
+            }
         }
         let mut fragments = mol.fragments();
         fragments.iter_mut().for_each(|f| f.sort_unstable());
+        fragments.sort_by_key(|f| rests(f));
+        let num_movable = fragments.partition_point(|f| !rests(f));
 
         let centres = (0..n)
             .filter_map(|i| {
@@ -434,7 +477,7 @@ impl Moves {
                 set.torsion
             },
             if rings.is_empty() { 0.0 } else { set.ring },
-            if fragments.len() < 2 {
+            if fragments.len() < 2 || num_movable == 0 {
                 0.0
             } else {
                 set.molecule
@@ -460,6 +503,8 @@ impl Moves {
                 .max_radius
                 .unwrap_or_else(|| 2.0 * packing_radius(&fragments, &mol.coords)),
             fragments,
+            num_movable,
+            anchored: opts.constraints.iter().any(anchors),
             centres,
             double_bonds,
         })
@@ -489,7 +534,7 @@ impl Moves {
                     x[a] = add(x[a], scale(v, self.set.ring_displacement));
                 }
             } else {
-                let f = &self.fragments[pick(r[1], self.fragments.len())];
+                let f = &self.fragments[pick(r[1], self.num_movable)];
                 let (q, s) = (d.uniform(k + 1), d.uniform(k + 2));
                 let z = 2.0 * q[0] - 1.0;
                 let (sn, cs) = (2.0 * std::f64::consts::PI * q[1]).sin_cos();
@@ -535,6 +580,11 @@ impl Moves {
                     .iter()
                     .all(|f| dist(average(x, f), c) <= self.max_radius))
     }
+}
+
+/// Whether a constraint ties its atom to a place.
+fn anchors(c: &Constraint) -> bool {
+    matches!(c, Constraint::Fixed { .. } | Constraint::Position { .. })
 }
 
 fn average(x: &[V3], atoms: &[usize]) -> V3 {
@@ -599,13 +649,23 @@ pub(crate) fn prepare(mol: &Molecule, opts: &BasinHoppingOptions) -> Result<(Mov
     }
     let moves = Moves::new(mol, opts)?;
     let frags = &moves.fragments;
+    let mut tied = vec![false; mol.num_atoms()];
+    for c in opts.constraints.iter().filter(|c| anchors(c)) {
+        c.atoms().into_iter().for_each(|a| tied[a] = true);
+    }
+    let tied: Vec<bool> = frags.iter().map(|f| f.iter().any(|&a| tied[a])).collect();
+    let input = |f: &[usize]| -> Vec<V3> { f.iter().map(|&a| mol.coords[a]).collect() };
     let pools: Vec<Vec<Vec<V3>>> = match &opts.start {
         HoppingStart::Etkdg {
             params,
             num_conformers,
         } => frags
             .iter()
-            .map(|f| {
+            .zip(&tied)
+            .map(|(f, &tied)| {
+                if tied {
+                    return Ok(vec![input(f)]);
+                }
                 let m = extract_molecule(mol, f);
                 if f.len() < 2 {
                     return Ok(vec![m.coords.clone()]);
@@ -623,13 +683,20 @@ pub(crate) fn prepare(mol: &Molecule, opts: &BasinHoppingOptions) -> Result<(Mov
                 Ok(c)
             })
             .collect::<Result<_>>()?,
-        _ => frags
-            .iter()
-            .map(|f| vec![f.iter().map(|&a| mol.coords[a]).collect()])
-            .collect(),
+        _ => frags.iter().map(|f| vec![input(f)]).collect(),
     };
     let place = frags.len() > 1 && !matches!(opts.start, HoppingStart::Input);
     let radius = packing_radius(frags, &mol.coords);
+    // fragments tied to a place are there first, the others around them
+    let resting: Vec<V3> = (frags.iter().zip(&tied))
+        .filter(|(_, tied)| **tied)
+        .flat_map(|(f, _)| input(f))
+        .collect();
+    let middle = if resting.is_empty() {
+        [0.0; 3]
+    } else {
+        centroid(&resting)
+    };
     let starts = (0..opts.num_chains)
         .into_par_iter()
         .map(|c| {
@@ -642,8 +709,8 @@ pub(crate) fn prepare(mol: &Molecule, opts: &BasinHoppingOptions) -> Result<(Mov
             }
             let mut rng = ChaCha8Rng::seed_from_u64(opts.seed);
             rng.set_stream(c as u64);
-            let mut placed: Vec<V3> = Vec::new();
-            for (f, p) in frags.iter().zip(&pools) {
+            let mut placed = resting.clone();
+            for ((f, p), _) in frags.iter().zip(&pools).zip(&tied).filter(|(_, t)| !**t) {
                 let conf = &p[rng.gen_range(0..p.len())];
                 let cc = centroid(conf);
                 let mut r = radius;
@@ -651,7 +718,7 @@ pub(crate) fn prepare(mol: &Molecule, opts: &BasinHoppingOptions) -> Result<(Mov
                     let (rot, t) = (random_rotation(&mut rng), random_in_ball(&mut rng, r));
                     let pts: Vec<V3> = conf
                         .iter()
-                        .map(|&q| add(mat_vec(&rot, sub(q, cc)), t))
+                        .map(|&q| add(add(mat_vec(&rot, sub(q, cc)), t), middle))
                         .collect();
                     if pts
                         .iter()
@@ -991,7 +1058,7 @@ fn search(
     job: Option<&Ctx>,
 ) -> Result<BasinHoppingResult> {
     let (moves, starts) = prepare(mol, opts)?;
-    let ff = builder.build_dyn(mol, &[])?;
+    let ff = builder.build_dyn(mol, &opts.constraints)?;
     let first = common_start(&starts).map(|s| {
         let mut x = s.clone();
         let e = quench(&*ff, &mut x, opts);
@@ -1134,7 +1201,7 @@ fn search_gpu<B: ForceFieldBuilder + 'static>(
     job: Option<&Ctx>,
 ) -> Result<BasinHoppingResult> {
     let (moves, starts) = prepare(mol, opts)?;
-    let ff = builder.build_fast(mol, &[])?;
+    let ff = builder.build_fast(mol, &opts.constraints)?;
     if mol.num_atoms() >= AGGREGATE {
         return search_aggregate(mol, &ff, &moves, &starts, opts, gpu, job);
     }

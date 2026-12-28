@@ -317,12 +317,16 @@ impl FastForceField {
         &self.bonded
     }
 
+    /// Constraint terms (fixed atoms: [`ForceField::fixed_points`]).
+    pub(crate) fn constraints(&self) -> &[compile::ConstraintTerm] {
+        &self.constraints.terms
+    }
+
     /// Contribs evaluated through their own code, if apart from them the
-    /// force field consists of bonded tables and exact pairs only (no
-    /// constraints or fixed atoms).
+    /// force field consists of bonded tables, exact pairs, constraints and
+    /// fixed atoms only.
     pub(crate) fn exact_opaque(&self) -> Option<Vec<&dyn crate::ff::Contrib>> {
-        if matches!(self.nb, Nb::Other(_)) || !self.constraints.is_empty() || !self.fixed.is_empty()
-        {
+        if matches!(self.nb, Nb::Other(_)) {
             return None;
         }
         let all = self.opaque_src.as_ref().map_or(&[][..], |s| s.contribs());

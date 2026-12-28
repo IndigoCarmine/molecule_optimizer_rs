@@ -1,8 +1,8 @@
 // Preconditioned L-BFGS for one large aggregate (see `aggregate.rs`). Every
 // pass works on the whole system; `control` and `solve` decide.
 // The Rust side prepends the force field (MMFF, GAFF), M (L-BFGS memory),
-// NKIND, SPLIT, SLICE, ALL (renew the blocks in this step) and the status codes, and appends
-// `terms.wgsl`.
+// NKIND, SPLIT, SLICE, ALL (renew the blocks in this step), EXTRA (constraints, fixed atoms or custom torsions) and
+// the status codes, and appends `terms.wgsl` and, if EXTRA, `extra.wgsl`.
 
 struct Params {
     n: u32,
@@ -107,6 +107,14 @@ const ESCALE: f32 = 1048576.0;
 /// Coordinates relative to the first atom of the term: no digits are lost.
 var<private> origin: vec3<i32>;
 
+fn set_origin(t: Term, x: u32) {
+    origin = pos[x + idx[t.atoms]].xyz;
+    if (EXTRA && t.kind == 8u) {
+        // a position constraint
+        origin = vec3<i32>(0);
+    }
+}
+
 fn coord(x: u32, t: u32) -> vec3<f32> {
     return vec3<f32>(pos[x + idx[t]].xyz - origin) * ctl[rep].unit;
 }
@@ -114,6 +122,11 @@ fn coord(x: u32, t: u32) -> vec3<f32> {
 /// Number of the descent. Several descents of one system run side by side,
 /// so that they share the idle time between the passes.
 var<private> rep: u32;
+
+/// Behind the table of the kinds, if EXTRA: position of a flag per atom.
+fn is_fixed(i: u32) -> bool {
+    return idx[idx[P.hdr + 4u + 6u * NKIND] + i] != 0u;
+}
 
 fn other() -> u32 {
     return 1u - ctl[rep].cur;
@@ -185,9 +198,11 @@ fn bonded_term(i: u32, x: u32) {
     if (t.na == 0u) {
         return;
     }
-    origin = pos[x + idx[t.atoms]].xyz;
+    set_origin(t, x);
     var e: f32;
-    if (MMFF) {
+    if (EXTRA && t.kind >= 5u) {
+        e = term_extra(t.kind, x, t.atoms, t.par, t.slot);
+    } else if (MMFF) {
         e = term_mmff(t.kind, x, t.atoms, t.par, t.slot);
     } else if (GAFF) {
         e = term_gaff(t.kind, x, t.atoms, t.par, t.slot);
@@ -223,10 +238,16 @@ fn finish_atom(i: u32, h: u32, g0: vec4<f32>) -> vec4<f32> {
     for (var s = idx[P.inc + i]; s < idx[P.inc + i + 1u]; s++) {
         g += slots[rep * 2u * P.nslots + idx[s]];
     }
+    if (EXTRA && is_fixed(i)) {
+        g = vec4<f32>(vec3<f32>(0.0), g.w);
+    }
     vecs[row(h) + i] = vec4<f32>(g.xyz, 0.0);
-    let e = i32(round(clamp(g.w, -2000.0, 2000.0) * ESCALE));
+    // (strong constraints can have much energy; the sum must fit 2^31 / 16)
+    let top = min(1e6, 1.2e8 / f32(P.n));
+    let w = clamp(g.w, -top, top) * 16.0;
+    let hi = floor(w);
     let a = abs(g.xyz);
-    return vec4<f32>(f32(e >> 16u), f32(e & 0xffff), dot(g.xyz, vecs[row(VP) + i].xyz), max(a.x, max(a.y, a.z)));
+    return vec4<f32>(hi, round((w - hi) * 65536.0), dot(g.xyz, vecs[row(VP) + i].xyz), max(a.x, max(a.y, a.z)));
 }
 
 /// Trial structure: near pairs, and the far pairs with the forces they had at
@@ -564,9 +585,21 @@ fn internals(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgrou
         return;
     }
     let x = half(ctl[rep].cur);
-    origin = pos[x + idx[t.atoms]].xyz;
-    let k = sqrt(max(curvature(t.kind, t.par), 0.0));
+    set_origin(t, x);
     let s = P.nslots + t.slot;
+    var k: f32;
+    if (EXTRA && t.kind >= 5u) {
+        k = sqrt(max(curvature_extra(t.kind, x, t.atoms, t.par), 0.0));
+    } else {
+        k = sqrt(max(curvature(t.kind, t.par), 0.0));
+    }
+    if (EXTRA && t.kind == 8u) {
+        // position constraint: the same in all directions
+        put(s, vec3<f32>(k, 0.0, 0.0));
+        put(s + 1u, vec3<f32>(0.0, k, 0.0));
+        put(s + 2u, vec3<f32>(0.0, 0.0, k));
+        return;
+    }
     let a = coord(x, t.atoms);
     let b = coord(x, t.atoms + 1u);
     if (t.na == 2u) {
@@ -681,7 +714,7 @@ fn assemble(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nw: 
     let len = idx[e + 3u];
     let x = half(ctl[rep].cur);
     var m = mat3x3<f32>();
-    if (i != j) {
+    if (i != j && !(EXTRA && (is_fixed(i) || is_fixed(j)))) {
         m = pair_hessian(vec3<f32>(pos[x + i].xyz - pos[x + j].xyz) * ctl[rep].unit, pair_id(i, j));
         m = -1.0 * m;
     }
@@ -706,7 +739,8 @@ fn diagonal(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_ind
     let live = i < P.n && running();
     let x = half(ctl[rep].cur);
     var m = mat3x3<f32>();
-    if (live) {
+    // (a fixed atom only has the damping, so that it gets no direction)
+    if (live && !(EXTRA && is_fixed(i))) {
         let at = pos[x + i].xyz;
         for (var j = part; j < P.n; j += SPLIT) {
             let d = vec3<f32>(at - pos[x + j].xyz) * ctl[rep].unit;

@@ -676,6 +676,42 @@ impl CustomBondedContrib {
     pub fn num_terms(&self) -> usize {
         self.atoms.len() / self.kind.arity()
     }
+    /// Atoms of all terms, one after the other.
+    pub(crate) fn atoms(&self) -> &[usize] {
+        &self.atoms
+    }
+    /// Values of the inputs of the hoisted kernel behind the geometry, for
+    /// term `t`: hoisted parameters, then the globals as they are now.
+    pub(crate) fn inputs(&self, t: usize) -> Vec<f64> {
+        let nh = self.kernel.n_hoisted();
+        let globals = self.kernel.global_indices().iter();
+        (self.hoisted[t * nh..(t + 1) * nh].iter().copied())
+            .chain(globals.map(|&g| self.globals.value(g)))
+            .collect()
+    }
+    /// Typical large curvature of torsion term `t` with the given
+    /// [`Self::inputs`]: the 90th percentile of `|d2E/dphi2|` over the
+    /// circle, which leaves out kinks of the expression.
+    pub(crate) fn torsion_curvature(&self, inputs: &[f64]) -> f64 {
+        const N: usize = 72;
+        let prog = &self.kernel.eg;
+        let mut regs = prog.init_regs();
+        regs[1..=inputs.len()].copy_from_slice(inputs);
+        let step = std::f64::consts::TAU / N as f64;
+        let d: Vec<f64> = (0..N)
+            .map(|i| {
+                regs[0] = (i as f64 + 0.5) * step - std::f64::consts::PI;
+                prog.run(&mut regs);
+                regs[prog.output_reg(1)]
+            })
+            .collect();
+        let mut c: Vec<f64> = (0..N)
+            .map(|i| ((d[(i + 1) % N] - d[i]) / step).abs())
+            .filter(|c| c.is_finite())
+            .collect();
+        c.sort_by(f64::total_cmp);
+        c.get(c.len() * 9 / 10).copied().unwrap_or(0.0)
+    }
 
     /// Sets the geometric inputs of term `t` in `regs`.
     #[inline]

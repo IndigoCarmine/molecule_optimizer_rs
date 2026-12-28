@@ -175,7 +175,25 @@ GAFF2 with charges:
 | 4,000 | 39 | 845 ms | 190 ms | 4.5x |
 | 960 | 67 | 828 ms | 260 ms | 3.2x |
 
-The GPU works in `f32` and takes another path than the CPU minimizers: some structures end in another minimum, higher or lower (4 to 8 % in tests on the benchmark molecules, more for large flexible ones). For RDKit's result, use the CPU. Constraints, fixed atoms and custom terms are not supported by `GpuMinimizer`.
+The GPU works in `f32` and takes another path than the CPU minimizers: some structures end in another minimum, higher or lower (4 to 8 % in tests on the benchmark molecules, more for large flexible ones). For RDKit's result, use the CPU.
+
+### Constraints and extra torsions on the GPU
+
+All three calculations accept distance, angle, dihedral and position constraints, fixed atoms, and `CustomTorsion` terms with any expression. Fixed atoms keep their input coordinates exactly.
+
+```rust
+use molecule_optimizer_rs::ff::{Constraint, custom::{CustomTorsion, WithCustomTerms}};
+
+let extra = CustomTorsion::new("extra", "k*(1 + cos(n*phi - d))", &["k", "n", "d"])
+    .term(0, 1, 2, 3, &[2.0, 3.0, 0.0]);
+let builder = FastBuilder::new(WithCustomTerms::new(MmffBuilder::default()).with(extra)?, FastOptions::exact());
+let ff = builder.build_fast(&mol, &[Constraint::Fixed { i: 0 }, Constraint::dihedral(4, 5, 6, 7, 60.0, 1.0)])?;
+```
+
+- Every new expression compiles a shader on first use; terms that differ only in their parameters share one. Global parameters are read when a calculation starts.
+- Basin hopping takes constraints from `BasinHoppingOptions::constraints`.
+- Very stiff constraints exceed the precision of `f32`; such structures are finished on the CPU.
+- The other custom terms (bond, angle, external, nonbonded) are an error on the GPU.
 
 ### Large aggregates
 
@@ -207,7 +225,7 @@ A droplet has very many minima, and each method ends in another one. A single fa
 
 The other force fields take about as long on the GPU: 0.08 to 0.13 s with UFF (0.24 s for water, whose UFF has no charges and many soft contacts), 0.08 to 0.15 s with GAFF and GAFF2 with charges. Water needs GAFF 1.81 (see [GAFF](#gaff)).
 
-UFF, MMFF and GAFF without constraints or custom terms are supported. The CPU takes over above 30,000 atoms and for systems with more than 65,000 different kinds of atom pairs, such as a large molecule in which every atom has its own charge.
+UFF, MMFF and GAFF are supported, on CPU and GPU also with constraints, fixed atoms and [custom torsions](#constraints-and-extra-torsions-on-the-gpu). The CPU takes over above 30,000 atoms and for systems with more than 65,000 different kinds of atom pairs, such as a large molecule in which every atom has its own charge.
 
 ## Basin hopping
 
@@ -224,6 +242,7 @@ println!("{:?}", r.global_minimum().map(|m| m.energy));
 
 - The CPU version takes any force field, AM1 included; the GPU version UFF, MMFF and GAFF.
 - On the GPU a chain does everything (minimization, tests, next move) without the CPU, so no chain waits for another. The minima are finished on the CPU in `f64`.
+- `constraints` in the options (also on the CPU) belong to the energy in all steps. No move displaces a fixed atom. Molecules with a fixed atom or a position constraint start at their input coordinates, and random placement puts the others around them.
 - The temperature steers the search; the minima are not a Boltzmann ensemble.
 
 Steps per second with MMFF94, RTX 5070 Ti (1000 chains) against 24 CPU threads (240 chains):

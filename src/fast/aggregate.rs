@@ -15,7 +15,7 @@
 //! in another local minimum.
 
 use super::FastForceField;
-use super::source::{Form, Pairs, Source};
+use super::source::{ANGLE, CUSTOM, DISTANCE, Form, Layout, NKIND, POSITION, Pairs, Source};
 use crate::error::{Error, Result};
 use crate::ff::ForceField;
 use nalgebra::{DMatrix, Matrix3, Vector3};
@@ -25,6 +25,7 @@ use std::collections::VecDeque;
 /// Largest block (atoms); larger molecules are cut into pieces.
 const MAX_BLOCK: usize = 64;
 use crate::ff::mmff::MDYNE_A_TO_KCAL_MOL;
+use crate::ff::utils::{RAD2DEG, Torsion};
 /// Pairs beyond this distance (Å) are left out of the blocks (not of the
 /// energy).
 pub(crate) const BLOCK_CUTOFF: f64 = 8.0;
@@ -81,6 +82,7 @@ pub struct AggregateResult {
 pub(crate) struct Blocks<'a> {
     pub src: Source<'a>,
     pub form: Form,
+    pub layout: Layout,
     /// Atoms of every block.
     pub atoms: Vec<Vec<usize>>,
     /// Block of every atom and position in it.
@@ -171,18 +173,13 @@ fn internal_gradients(a: &[Vector3<f64>], out_of_plane: bool) -> [Vector3<f64>; 
 
 impl<'a> Blocks<'a> {
     pub fn new(ff: &'a FastForceField) -> Result<Blocks<'a>> {
-        let src = Source::new(ff).ok_or_else(|| {
-            Error::InvalidArgument(
-                "minimize_aggregate needs a UFF, MMFF or GAFF force field in exact mode, without \
-                 constraints or custom terms"
-                    .into(),
-            )
-        })?;
-        let form = src.form.unwrap_or(Form::Uff);
+        let src = Source::new(ff, "minimize_aggregate")?;
+        let layout = Layout::new([&src]);
+        let form = layout.form;
         let n = ff.num_points();
         // bonds are the first table of every force field
         let mut near: Vec<Vec<usize>> = vec![Vec::new(); n];
-        let kinds = src.kinds(form);
+        let kinds = src.kinds(&layout);
         for (&a, &b) in kinds[0].0[0].iter().zip(kinds[0].0[1]) {
             near[a as usize].push(b as usize);
             near[b as usize].push(a as usize);
@@ -219,6 +216,7 @@ impl<'a> Blocks<'a> {
         Ok(Blocks {
             src,
             form,
+            layout,
             atoms,
             place,
             pairs,
@@ -244,6 +242,48 @@ impl<'a> Blocks<'a> {
         }
     }
 
+    /// The same for the kinds behind those of the force field, with the atoms
+    /// at `a`. A constraint has none within its range.
+    fn extra_curvature(&self, kind: usize, p: &[&[f64]], t: usize, a: &[Vector3<f64>]) -> f64 {
+        if kind >= CUSTOM {
+            return p[0][t];
+        }
+        let q = |i: usize| p[i][t];
+        if kind == POSITION {
+            let o = self.src.anchor.unwrap_or_default();
+            let d = a[0] - Vector3::new(o[0] + q(0), o[1] + q(1), o[2] + q(2));
+            return if d.norm() > q(3) { q(4) } else { 0.0 };
+        }
+        let (min, max, k) = (q(0), q(1), q(2));
+        let outside = |v: f64| v < min || v > max;
+        let (out, k) = match kind {
+            DISTANCE => (outside((a[0] - a[1]).norm()), k),
+            ANGLE => (
+                outside((a[0] - a[1]).angle(&(a[2] - a[1])) * RAD2DEG),
+                2.0 * RAD2DEG * RAD2DEG * k,
+            ),
+            _ => {
+                let [a, b, c, d] = [0, 1, 2, 3].map(|i| a[i].into());
+                let v = Torsion::new(a, b, c, d).angle() * RAD2DEG;
+                let inside = if min > max {
+                    v > min || v < max
+                } else {
+                    v > min && v < max
+                };
+                (!inside, 2.0 * RAD2DEG * RAD2DEG * k)
+            }
+        };
+        if out { k } else { 0.0 }
+    }
+
+    /// Whether the blocks have an entry for the atoms at two places of a term
+    /// (if it is within a block): fixed atoms only have the damping there, and
+    /// the places of a position constraint are directions.
+    pub fn in_blocks(&self, kind: usize, place: [usize; 2], atoms: [u32; 2]) -> bool {
+        !atoms.iter().any(|&a| self.src.is_fixed(a as usize))
+            && (kind != POSITION || place[0] == place[1])
+    }
+
     /// Inverse blocks at `x`.
     pub fn inverse(&self, x: &[f64], damping: f64) -> Vec<DMatrix<f64>> {
         let mut h: Vec<DMatrix<f64>> = self
@@ -251,21 +291,35 @@ impl<'a> Blocks<'a> {
             .iter()
             .map(|a| DMatrix::from_diagonal_element(3 * a.len(), 3 * a.len(), damping))
             .collect();
-        for (kind, (idx, p)) in self.src.kinds(self.form).iter().enumerate() {
+        for (kind, (idx, p)) in self.src.kinds(&self.layout).iter().enumerate() {
             let oop = self.form != Form::Gaff && kind == 3;
             for t in 0..idx[0].len() {
-                let k = self.curvature(kind, p, t);
-                // (some out-of-plane constants of MMFF are negative)
-                if k <= 0.0 {
-                    continue;
-                }
                 let mut a = [Vector3::zeros(); 4];
                 for (a, v) in a.iter_mut().zip(idx) {
                     *a = Vector3::from_column_slice(&x[3 * v[t] as usize..][..3]);
                 }
-                let g = internal_gradients(&a[..idx.len()], oop);
-                for (gi, vi) in g.iter().zip(idx) {
-                    for (gj, vj) in g.iter().zip(idx) {
+                let a = &a[..idx.len()];
+                let k = if kind < NKIND {
+                    self.curvature(kind, p, t)
+                } else {
+                    self.extra_curvature(kind, p, t, a)
+                };
+                // (some out-of-plane constants of MMFF are negative)
+                if k <= 0.0 {
+                    continue;
+                }
+                let g = if kind == POSITION {
+                    // the same in all directions
+                    let e = Matrix3::identity();
+                    [0, 1, 2, 0].map(|c| e.column(c).into_owned())
+                } else {
+                    internal_gradients(a, oop)
+                };
+                for (i, (gi, vi)) in g.iter().zip(idx).enumerate() {
+                    for (j, (gj, vj)) in g.iter().zip(idx).enumerate() {
+                        if !self.in_blocks(kind, [i, j], [vi[t], vj[t]]) {
+                            continue;
+                        }
                         let (a, b) = (self.place[vi[t] as usize], self.place[vj[t] as usize]);
                         if a.0 == b.0 {
                             add(&mut h[a.0], a.1, b.1, &(gi * gj.transpose() * k));
@@ -296,10 +350,15 @@ impl<'a> Blocks<'a> {
                     // only what keeps the block positive definite
                     let (f1, f2) = (f1.max(0.0) / r, f2.max(0.0));
                     let m = d * d.transpose() * ((f2 - f1) / (r * r)) + Matrix3::identity() * f1;
-                    diag[i] += m;
-                    diag[j] += m;
+                    let fixed = [i, j].map(|a| self.src.is_fixed(a));
+                    if !fixed[0] {
+                        diag[i] += m;
+                    }
+                    if !fixed[1] {
+                        diag[j] += m;
+                    }
                     let (a, b) = (self.place[i], self.place[j]);
-                    if a.0 == b.0 {
+                    if a.0 == b.0 && fixed == [false; 2] {
                         off.push((a.0, a.1, b.1, -m));
                     }
                 }
@@ -372,7 +431,9 @@ pub(crate) fn largest(g: &[f64]) -> f64 {
 /// in place) with preconditioned L-BFGS; see the [module docs](self).
 ///
 /// For UFF, MMFF and GAFF force fields in exact mode, which must
-/// include the interactions between molecules (the default).
+/// include the interactions between molecules (the default). Constraints,
+/// fixed atoms and [custom torsions](crate::ff::custom::CustomTorsion) are
+/// supported, other custom terms are an error.
 pub fn minimize_aggregate(
     ff: &FastForceField,
     pos: &mut [f64],

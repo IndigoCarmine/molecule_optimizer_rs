@@ -1,7 +1,7 @@
 // Whole minimizations on the GPU: one workgroup minimizes one structure
 // (see `minimize.rs`). This is the part shared by the entry points
 // `minimize_main.wgsl` and `hopping.wgsl`, which define Params and Ctl. The Rust side prepends the constants WG, NKIND, the
-// force field (MMFF, GAFF; neither: UFF) and the status codes. The control state is computed by every invocation
+// force field (MMFF, GAFF; neither: UFF), EXTRA (constraints, fixed atoms or custom torsions) and the status codes. The control state is computed by every invocation
 // from reduced values, which are the same for all of them.
 
 struct Sys {
@@ -64,8 +64,9 @@ fn coord(x: u32, t: u32) -> vec3<f32> {
     return vecs[x + idx[t]].xyz;
 }
 
-fn params_at(p: u32) -> vec3<f32> {
-    return vec3<f32>(par[p], par[p + 1u], par[p + 2u]);
+/// Behind the table of the kinds, if EXTRA: position of a flag per atom.
+fn is_fixed(a: u32) -> bool {
+    return idx[idx[hdr + 4u + 6u * NKIND] + a] != 0u;
 }
 
 /// Sums of `v` and `u` and maximum of `m` over the workgroup.
@@ -108,7 +109,9 @@ fn evaluate(xv: u32, gv: u32) -> Red {
         let np = idx[h + 5u];
         for (var t = lid; t < cnt; t += WG) {
             var v: f32;
-            if (MMFF) {
+            if (EXTRA && k >= 5u) {
+                v = term_extra(k, x, ti + na * t, tp + np * t, f0 + ts + na * t);
+            } else if (MMFF) {
                 v = term_mmff(k, x, ti + na * t, tp + np * t, f0 + ts + na * t);
             } else if (GAFF) {
                 v = term_gaff(k, x, ti + na * t, tp + np * t, f0 + ts + na * t);
@@ -139,6 +142,10 @@ fn evaluate(xv: u32, gv: u32) -> Red {
             e += 0.5 * v.x;
             ea += 0.5 * abs(v.x);
             g += v.y * d;
+        }
+        // without forces and in no update of the Hessian a fixed atom rests
+        if (EXTRA && is_fixed(a)) {
+            g = vec3<f32>(0.0);
         }
         vecs[vi(gv, a)] = vec4<f32>(g, 0.0);
         gd += dot(g, vecs[vi(VD, a)].xyz);

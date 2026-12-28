@@ -5,6 +5,7 @@ use molecule_optimizer_rs::Molecule;
 use molecule_optimizer_rs::calc::assembly::combine_molecules;
 use molecule_optimizer_rs::fast::aggregate::{AggregateOptions, minimize_aggregate};
 use molecule_optimizer_rs::fast::{FastBuilder, FastForceField, FastOptions};
+use molecule_optimizer_rs::ff::custom::{CustomExternal, CustomTorsion, WithCustomTerms};
 use molecule_optimizer_rs::ff::gaff::{GaffBuilder, GaffVariant};
 use molecule_optimizer_rs::ff::mmff::{MmffBuilder, MmffMolProperties, MmffVariant};
 use molecule_optimizer_rs::ff::uff::UffBuilder;
@@ -161,14 +162,119 @@ fn basin_hopping_of_a_large_aggregate() {
     }
 }
 
+/// The first molecule of [`droplet`] fixed, the fifth one tied to a place,
+/// the third and the fourth pulled together.
+fn tied(mol: &Molecule) -> Vec<Constraint> {
+    let n = mol.num_atoms() / 18;
+    let mut c: Vec<_> = (0..n).map(|i| Constraint::Fixed { i }).collect();
+    c.push(Constraint::Position {
+        i: 4 * n,
+        pos: None,
+        max_displ: 0.1,
+        k: 200.0,
+    });
+    c.push(Constraint::distance(2 * n, 3 * n, 4.0, 300.0));
+    c
+}
+
+fn check_tied(mol: &Molecule, x: &[f64]) {
+    let n = mol.num_atoms() / 18;
+    let start = mol.flat_coords();
+    assert_eq!(x[..3 * n], start[..3 * n]);
+    let d = |a: &[f64], b: &[f64]| -> f64 {
+        let s: f64 = a.iter().zip(b).map(|(a, b)| (a - b).powi(2)).sum();
+        s.sqrt()
+    };
+    let r = 12 * n..12 * n + 3;
+    let moved = d(&x[r.clone()], &start[r]);
+    assert!(moved < 0.2, "{moved}");
+    let d = d(&x[6 * n..6 * n + 3], &x[9 * n..9 * n + 3]);
+    assert!((d - 4.0).abs() < 0.1, "{d}");
+}
+
+#[test]
+fn constraints_and_custom_torsions() {
+    let mol = droplet(18);
+    // around every bond between heavy atoms
+    let mut t = CustomTorsion::new("turn", "k*(1 + cos(3*phi - 1))", &["k"]);
+    let heavy = |i: usize| mol.atom(i).atomic_num > 1;
+    for b in mol.bonds() {
+        let end = |a: usize, o: usize| mol.neighbors(a).find(|&x| x != o);
+        if heavy(b.begin)
+            && heavy(b.end)
+            && let (Some(i), Some(l)) = (end(b.begin, b.end), end(b.end, b.begin))
+        {
+            t.add_term([i, b.begin, b.end, l], &[1.5]);
+        }
+    }
+    let b = WithCustomTerms::new(MmffBuilder::default())
+        .with(t)
+        .unwrap();
+    let ff = FastBuilder::new(b, FastOptions::exact())
+        .build_fast(&mol, &tied(&mol))
+        .unwrap();
+    let opts = AggregateOptions::default();
+    let check = |x: &[f64], r: molecule_optimizer_rs::fast::aggregate::AggregateResult| {
+        assert!(r.converged, "{r:?}");
+        assert!(r.iterations < 6000, "{r:?}");
+        assert!(largest_gradient(&ff, x) <= 0.01);
+        check_tied(&mol, x);
+    };
+    let mut x = mol.flat_coords();
+    let r = minimize_aggregate(&ff, &mut x, &opts).unwrap();
+    check(&x, r);
+    #[cfg(feature = "gpu")]
+    {
+        use molecule_optimizer_rs::fast::gpu::{GpuContext, GpuMinimizer};
+        let Ok(ctx) = GpuContext::new_blocking() else {
+            return;
+        };
+        let gpu = GpuMinimizer::new(&ctx);
+        let mut x = mol.flat_coords();
+        let r = gpu.minimize_aggregate(&ff, &mut x, &opts).unwrap();
+        check(&x, r);
+    }
+}
+
+/// Also through the search for large systems.
+#[cfg(feature = "gpu")]
+#[test]
+fn basin_hopping_with_constraints() {
+    use molecule_optimizer_rs::calc::{BasinHoppingOptions, basin_hopping_gpu};
+    use molecule_optimizer_rs::fast::gpu::{GpuContext, GpuMinimizer};
+    let Ok(ctx) = GpuContext::new_blocking() else {
+        return;
+    };
+    let mol = droplet(18);
+    let opts = BasinHoppingOptions {
+        num_chains: 2,
+        num_hops: 3,
+        hop_max_iters: 5000,
+        constraints: tied(&mol),
+        ..Default::default()
+    };
+    let gpu = GpuMinimizer::new(&ctx);
+    let r = basin_hopping_gpu(&mol, &builder(), &opts, &gpu).unwrap();
+    assert_eq!((r.hops, r.rejected_failed), (6, 0));
+    assert!(!r.minima.is_empty());
+    for m in &r.minima {
+        let x: Vec<f64> = m.coords.iter().flatten().copied().collect();
+        check_tied(&mol, &x);
+    }
+}
+
 #[test]
 fn bad_input() {
     let mol = droplet(2);
     let opts = AggregateOptions::default();
-    let fixed = builder()
-        .build_fast(&mol, &[Constraint::Fixed { i: 0 }])
+    let wall = CustomExternal::new("wall", "x^2", &[]).atoms(0..5, &[]);
+    let wall = WithCustomTerms::new(MmffBuilder::default())
+        .with(wall)
         .unwrap();
-    assert!(minimize_aggregate(&fixed, &mut mol.flat_coords(), &opts).is_err());
+    let wall = FastBuilder::new(wall, FastOptions::exact());
+    let wall = wall.build_fast(&mol, &[]).unwrap();
+    let e = minimize_aggregate(&wall, &mut mol.flat_coords(), &opts).unwrap_err();
+    assert!(e.to_string().contains("Custom:wall"), "{e}");
     let ff = builder().build_fast(&mol, &[]).unwrap();
     assert!(minimize_aggregate(&ff, &mut [0.0; 3], &opts).is_err());
 }

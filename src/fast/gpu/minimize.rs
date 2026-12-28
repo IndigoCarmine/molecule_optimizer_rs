@@ -15,8 +15,9 @@ use super::GpuContext;
 use super::util::{self, Bind, Const};
 use crate::error::{Error, Result};
 use crate::fast::FastForceField;
-pub(super) use crate::fast::source::{Form, Pairs, Source, u};
+pub(super) use crate::fast::source::{Form, Layout, Pairs, Source, restore_fixed, u};
 use crate::ff::ForceField;
+use crate::ff::custom::wgsl;
 use crate::optim::{MinimizeOptions, MinimizeStatus, NoObserver, minimize_with};
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -26,6 +27,8 @@ use std::sync::Mutex;
 const CORE: &str = include_str!("shaders/minimize.wgsl");
 /// Terms of the force fields.
 pub(super) const TERMS: &str = include_str!("shaders/terms.wgsl");
+/// Constraints and custom torsions.
+const EXTRA: &str = include_str!("shaders/extra.wgsl");
 const MAIN: &str = include_str!("shaders/minimize_main.wgsl");
 /// Invocations per workgroup (structure) for small and large molecules, and
 /// the number of atoms from which a molecule counts as large.
@@ -34,8 +37,6 @@ pub(super) const LARGE: usize = 30;
 /// Vectors per structure (x, g, trial x, trial g, direction, H g, twice s
 /// and H y).
 pub(super) const NVEC: usize = 10;
-/// Most term kinds of a force field (MMFF; the others leave some empty).
-pub(super) const NKIND: usize = 5;
 /// Evaluations per submission (keeps each one far below driver time limits).
 const EVALS: u32 = 40;
 /// Buffer size at which a batch is split.
@@ -140,14 +141,19 @@ pub(super) struct Packed {
 
 impl Tables {
     /// Everything but the pair list; also returns the slots of every atom.
-    pub(super) fn pack_terms(&mut self, src: &Source, form: Form) -> (Packed, Vec<Vec<u32>>) {
+    pub(super) fn pack_terms(&mut self, src: &Source, layout: &Layout) -> (Packed, Vec<Vec<u32>>) {
         let n = src.ff.num_points();
         let hdr = self.idx.len();
-        self.idx.resize(hdr + 4 + 6 * NKIND, 0);
+        let flags = hdr + 4 + 6 * layout.nkind();
+        self.idx.resize(flags, 0);
+        if layout.extra.is_some() {
+            self.idx.push(u(flags + 1));
+            self.idx.extend((0..n).map(|i| u32::from(src.is_fixed(i))));
+        }
         self.idx[hdr] = u(n);
         let mut incident: Vec<Vec<u32>> = vec![Vec::new(); n];
         let mut nslots = 0;
-        for (k, (atoms, params)) in src.kinds(form).iter().enumerate() {
+        for (k, (atoms, params)) in src.kinds(layout).iter().enumerate() {
             let cnt = atoms[0].len();
             let h = hdr + 4 + 6 * k;
             let rec = [
@@ -179,13 +185,13 @@ impl Tables {
         (packed, incident)
     }
 
-    pub(super) fn pack(&mut self, src: &Source, form: Form) -> Packed {
+    pub(super) fn pack(&mut self, src: &Source, layout: &Layout) -> Packed {
         let n = src.ff.num_points();
-        let (packed, _) = self.pack_terms(src, form);
+        let (packed, _) = self.pack_terms(src, layout);
         let hdr = packed.hdr as usize;
         // pair list, each pair in the rows of both atoms
         let mut rows: Vec<Vec<(u32, [f32; 3])>> = vec![Vec::new(); n];
-        let pairs = Pairs::new(src, form);
+        let pairs = Pairs::new(src, layout.form);
         for (i, j, flag, p) in (0..pairs.len()).map(|t| pairs.get(t)) {
             let p = p.map(|x| x as f32);
             let f = u32::from(flag) << 31;
@@ -215,14 +221,86 @@ impl Tables {
     }
 }
 
-/// Pipelines for small and large molecules per [`Form`].
-pub(super) type Pipes = [Option<[wgpu::ComputePipeline; 2]>; 3];
+/// Compiled shaders per [`Layout`].
+pub(super) struct Cache<T>(Mutex<HashMap<Layout, T>>);
+
+impl<T> Default for Cache<T> {
+    fn default() -> Self {
+        Cache(Mutex::default())
+    }
+}
+
+impl<T: Clone> Cache<T> {
+    /// Most entries; every new expression of a custom torsion makes one.
+    const MAX: usize = 32;
+
+    pub(super) fn get(&self, layout: &Layout, make: impl FnOnce() -> T) -> T {
+        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = m.get(layout) {
+            return p.clone();
+        }
+        if m.len() >= Self::MAX {
+            m.clear();
+        }
+        let p = make();
+        m.insert(layout.clone(), p.clone());
+        p
+    }
+}
+
+/// Pipelines for small and large molecules.
+pub(super) type Pipes = Cache<[wgpu::ComputePipeline; 2]>;
+
+/// Constants of a shader that depend on the layout.
+pub(super) fn layout_consts(layout: &Layout) -> [(&'static str, Const); 4] {
+    [
+        ("NKIND", Const::U(u(layout.nkind()))),
+        ("MMFF", Const::B(layout.form == Form::Mmff)),
+        ("GAFF", Const::B(layout.form == Form::Gaff)),
+        ("EXTRA", Const::B(layout.extra.is_some())),
+    ]
+}
+
+/// The code of all terms.
+pub(super) fn terms(layout: &Layout) -> String {
+    let Some(codes) = &layout.extra else {
+        // never called
+        return format!(
+            "{TERMS}
+fn term_extra(k: u32, x: u32, t: u32, p: u32, s: u32) -> f32 {{ return 0.0; }}
+fn curvature_extra(k: u32, x: u32, t: u32, p: u32) -> f32 {{ return 0.0; }}
+"
+        );
+    };
+    let mut s = [TERMS, EXTRA, wgsl::HELPERS, wgsl::PRECISE].concat();
+    let mut cases = String::new();
+    for (k, code) in codes.iter().enumerate() {
+        s += &code.replace("custom_NAME", &format!("custom_{k}"));
+        // the arguments behind the angle
+        let head = code.split(')').next().unwrap_or_default();
+        let args: String = (0..head.matches(',').count())
+            .map(|i| format!(", par[p + {i}u]"))
+            .collect();
+        cases += &format!("        case {k}u: {{ return custom_{k}(phi{args}); }}\n");
+    }
+    s + "/// Energy and derivative of custom torsion `k`.
+fn custom_value(k: u32, phi: f32, p: u32) -> vec2<f32> {
+    switch k {
+" + &cases
+        + "        default: { return vec2<f32>(0.0); }
+    }
+}
+"
+}
 
 /// Minimizes many structures at once on the GPU.
 ///
 /// Made for conformers and libraries of drug-like molecules (hundreds of
 /// structures or more per call); a single molecule is faster on the CPU.
-/// UFF, MMFF94(s) and GAFF without constraints are supported.
+/// UFF, MMFF94(s) and GAFF are supported, with constraints, fixed atoms and
+/// [custom torsions](crate::ff::custom::CustomTorsion), whose global
+/// parameters are read at the start of a call. Other custom terms are an
+/// error.
 ///
 /// The path differs from the CPU minimizers, so a structure can end in
 /// another local minimum, and the convergence test is on the plain gradient.
@@ -247,13 +325,12 @@ pub(super) type Pipes = [Option<[wgpu::ComputePipeline; 2]>; 3];
 pub struct GpuMinimizer {
     pub(super) ctx: GpuContext,
     pub(super) layout: wgpu::BindGroupLayout,
-    /// Pipelines (small, large molecules) of every [`Form`], compiled on
-    /// first use.
-    pipes: Mutex<Pipes>,
+    /// Pipelines (small, large molecules), compiled on first use.
+    pipes: Pipes,
     /// The same for basin hopping.
-    pub(super) hop_pipes: Mutex<Pipes>,
+    pub(super) hop_pipes: Pipes,
     /// The same for large aggregates.
-    pub(super) agg_pipes: Mutex<[Option<super::aggregate::Stages>; 3]>,
+    pub(super) agg_pipes: Cache<super::aggregate::Stages>,
 }
 
 impl std::fmt::Debug for GpuMinimizer {
@@ -272,43 +349,35 @@ impl GpuMinimizer {
         GpuMinimizer {
             layout: util::seq_layout(ctx, "minimize", &kinds),
             ctx: ctx.clone(),
-            pipes: Mutex::default(),
-            hop_pipes: Mutex::default(),
-            agg_pipes: Mutex::default(),
+            pipes: Cache::default(),
+            hop_pipes: Cache::default(),
+            agg_pipes: Cache::default(),
         }
-    }
-
-    fn pipelines(&self, form: Form) -> [wgpu::ComputePipeline; 2] {
-        let mut p = self.pipes.lock().unwrap_or_else(|e| e.into_inner());
-        p[form as usize]
-            .get_or_insert_with(|| self.compile(form, &[], MAIN))
-            .clone()
     }
 
     /// Pipelines for small and large molecules with the entry point `main`.
     pub(super) fn compile(
         &self,
-        form: Form,
+        layout: &Layout,
         consts: &[(&str, Const)],
         main: &str,
     ) -> [wgpu::ComputePipeline; 2] {
+        let terms = terms(layout);
         WG.map(|wg| {
             let mut c = vec![
                 ("WG", Const::U(wg)),
-                ("NKIND", Const::U(NKIND as u32)),
-                ("MMFF", Const::B(form == Form::Mmff)),
-                ("GAFF", Const::B(form == Form::Gaff)),
                 ("NEW", Const::U(NEW)),
                 ("RUNNING", Const::U(RUNNING)),
                 ("CONVERGED", Const::U(CONVERGED)),
                 ("MAX_ITERS", Const::U(MAX_ITERS)),
                 ("STALLED", Const::U(STALLED)),
             ];
+            c.extend(layout_consts(layout));
             c.extend(consts);
             let m = util::module(
                 &self.ctx,
                 "minimize",
-                &[&util::header(&c), TERMS, CORE, main],
+                &[&util::header(&c), &terms, CORE, main],
             );
             util::pipeline(&self.ctx, "minimize", &m, "main", &self.layout)
         })
@@ -357,8 +426,9 @@ impl GpuMinimizer {
         Ok(raw
             .into_par_iter()
             .zip(systems)
-            .map(|((ctl, coords), (ff, _))| {
+            .map(|((ctl, coords), (ff, start))| {
                 let mut coords = coords;
+                restore_fixed(ff, &mut coords, start);
                 let mut iterations = ctl.iter as usize;
                 let mut converged = ctl.status == CONVERGED;
                 if matches!(ctl.status, NEW | RUNNING | STALLED) {
@@ -388,9 +458,9 @@ impl GpuMinimizer {
             .collect())
     }
 
-    /// Runs the minimizations and hands `(state, centroid, vector)` of every
+    /// Runs the minimizations and hands `(state, origin, vector)` of every
     /// structure to `sink`; `vector`: 0 = final coordinates relative to the
-    /// centroid, 1 = their gradient.
+    /// origin, 1 = their gradient.
     fn minimize_raw(
         &self,
         systems: &[(&FastForceField, &[f64])],
@@ -414,14 +484,12 @@ impl GpuMinimizer {
             let t = match known.get(&std::ptr::from_ref(ff)) {
                 Some(&t) => t,
                 None => {
-                    let src = Source::new(ff)
-                        .filter(|s| s.form.is_none() || form.is_none() || s.form == form)
-                        .ok_or_else(|| {
-                            Error::InvalidArgument(
-                                "GpuMinimizer needs UFF, MMFF or GAFF force fields (one kind                                  per call) in exact mode, without constraints or custom terms"
-                                    .into(),
-                            )
-                        })?;
+                    let src = Source::new(ff, "GpuMinimizer")?;
+                    if src.form.is_some() && form.is_some() && src.form != form {
+                        return Err(Error::InvalidArgument(
+                            "GpuMinimizer needs force fields of one kind per call".into(),
+                        ));
+                    }
                     form = form.or(src.form);
                     sources.push(src);
                     known.insert(ff, sources.len() - 1);
@@ -430,9 +498,13 @@ impl GpuMinimizer {
             };
             which.push(t);
         }
-        let form = form.unwrap_or(Form::Uff);
+        let layout = Layout::new(&sources);
+        // coordinates relative to the centroid keep the most digits
+        let centers: Vec<[f64; 3]> = (systems.iter().zip(&which))
+            .map(|((_, p), &t)| sources[t].origin(p))
+            .collect();
         let mut tables = Tables::default();
-        let packed: Vec<Packed> = sources.iter().map(|s| tables.pack(s, form)).collect();
+        let packed: Vec<Packed> = sources.iter().map(|s| tables.pack(s, &layout)).collect();
         let ctx = &self.ctx;
         let lim = ctx
             .limits()
@@ -482,10 +554,11 @@ impl GpuMinimizer {
             let end = at + recs.len();
             self.run(
                 &systems[at..end],
+                &centers[at..end],
                 recs,
                 &len,
                 &tab,
-                form,
+                &layout,
                 opts,
                 vector,
                 &mut sink,
@@ -499,29 +572,19 @@ impl GpuMinimizer {
     fn run(
         &self,
         systems: &[(&FastForceField, &[f64])],
+        centers: &[[f64; 3]],
         mut active: Vec<SysGpu>,
         len: &Lengths,
         tab: &[wgpu::Buffer; 2],
-        form: Form,
+        layout: &Layout,
         opts: &GpuMinimizeOptions,
         vector: usize,
         sink: &mut impl FnMut(&CtlGpu, &[f64; 3], &[[f32; 4]]),
     ) {
         let ctx = &self.ctx;
         let ns = systems.len();
-        // coordinates relative to the centroid keep the most digits
-        let centers: Vec<[f64; 3]> = systems
-            .iter()
-            .map(|(_, p)| {
-                let mut c = [0.0; 3];
-                for a in p.as_chunks::<3>().0 {
-                    (0..3).for_each(|d| c[d] += a[d]);
-                }
-                c.map(|x| x / (p.len() / 3) as f64)
-            })
-            .collect();
         let mut x: Vec<[f32; 4]> = Vec::with_capacity(len.xyz);
-        for ((_, p), c) in systems.iter().zip(&centers) {
+        for ((_, p), c) in systems.iter().zip(centers) {
             x.extend(p.as_chunks::<3>().0.iter().map(|a| {
                 [
                     (a[0] - c[0]) as f32,
@@ -551,7 +614,7 @@ impl GpuMinimizer {
             (params, bg)
         };
         let halves = [half(), half()];
-        let pipes = self.pipelines(form);
+        let pipes = self.pipes.get(layout, || self.compile(layout, &[], MAIN));
         let ctl_bytes = size_of_val(&ctls[..]);
         let back = util::readback(ctx, "minimize ctl readback", ctl_bytes);
         // The last structures would leave the GPU idle; the CPU finishes them
@@ -633,6 +696,7 @@ pub(super) fn upload<T: bytemuck::Pod>(ctx: &GpuContext, label: &str, data: &[T]
 mod tests {
     use super::*;
     use crate::Molecule;
+    use crate::fast::source::test_terms::{constraints, torsions};
     use crate::fast::{FastBuilder, FastOptions};
     use crate::ff::ForceFieldBuilder;
     use crate::ff::gaff::{GaffBuilder, GaffVariant};
@@ -649,13 +713,21 @@ mod tests {
     /// Every term of the shader against the CPU: energy and gradient at the
     /// unminimized structures of the benchmark set.
     fn check<B: ForceFieldBuilder + 'static>(gpu: &GpuMinimizer, builder: impl Fn(&Molecule) -> B) {
+        check_with(gpu, builder, |_| Vec::new());
+    }
+
+    fn check_with<B: ForceFieldBuilder + 'static>(
+        gpu: &GpuMinimizer,
+        builder: impl Fn(&Molecule) -> B,
+        constraints: impl Fn(&Molecule) -> Vec<crate::ff::Constraint>,
+    ) {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/benches/data/set/initial.sdf");
         let mols = crate::io::read_sdf(&std::fs::read_to_string(path).unwrap()).unwrap();
         let ffs: Vec<_> = mols
             .iter()
             .filter_map(|m| {
                 let fb = FastBuilder::new(builder(m), FastOptions::exact());
-                Some((fb.build_fast(m, &[]).ok()?, m.flat_coords()))
+                Some((fb.build_fast(m, &constraints(m)).ok()?, m.flat_coords()))
             })
             .collect();
         assert!(ffs.len() > 100);
@@ -693,5 +765,45 @@ mod tests {
             check(&gpu, |_| GaffBuilder::new(v));
             check(&gpu, |m| GaffBuilder::new(v).with_charges(charges(m)));
         }
+    }
+
+    /// The same with constraints, fixed atoms and custom torsions.
+    #[test]
+    fn extra_terms_match_cpu() {
+        let Ok(ctx) = GpuContext::new_blocking() else {
+            eprintln!("note: skipping GPU test: no adapter");
+            return;
+        };
+        let gpu = GpuMinimizer::new(&ctx);
+        check_with(&gpu, |_| MmffBuilder::default(), constraints);
+        check(&gpu, |m| torsions(m, MmffBuilder::default()));
+        check_with(&gpu, |m| torsions(m, MmffBuilder::default()), constraints);
+        check_with(&gpu, |m| torsions(m, UffBuilder::default()), constraints);
+        let gaff = |m: &Molecule| GaffBuilder::default().with_charges(charges(m));
+        check_with(&gpu, |m| torsions(m, gaff(m)), constraints);
+    }
+
+    /// The generated code is valid WGSL, also without a GPU.
+    #[test]
+    fn extra_terms_are_valid() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/data/paracetamol.mol");
+        let m = crate::io::read_file(path).unwrap().remove(0);
+        let b = torsions(&m, MmffBuilder::default());
+        let ff = FastBuilder::new(b, FastOptions::exact());
+        let ff = ff.build_fast(&m, &constraints(&m)).unwrap();
+        let layout = Layout::new([&Source::new(&ff, "test").unwrap()]);
+        // the first two expressions are the same
+        assert_eq!(layout.extra.as_ref().unwrap().len(), 3);
+        let mut c = vec![
+            ("WG", Const::U(64)),
+            ("NEW", Const::U(NEW)),
+            ("RUNNING", Const::U(RUNNING)),
+            ("CONVERGED", Const::U(CONVERGED)),
+            ("MAX_ITERS", Const::U(MAX_ITERS)),
+            ("STALLED", Const::U(STALLED)),
+        ];
+        c.extend(layout_consts(&layout));
+        let src = [&util::header(&c), &terms(&layout), CORE, MAIN].concat();
+        naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
     }
 }

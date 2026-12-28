@@ -13,14 +13,16 @@
 //! where it stops does not depend on timing.
 
 use super::minimize::{
-    Form, GpuMinimizer, LARGE, MAX_BYTES, NEW, NVEC, Source, SysGpu, Tables, u, upload,
+    GpuMinimizer, LARGE, Layout, MAX_BYTES, NEW, NVEC, Source, SysGpu, Tables, restore_fixed, u,
+    upload,
 };
 use super::util::{self, Const};
 use crate::calc::basin_hopping::{
     BasinHoppingOptions, Chain, Counts, DRAW_STRIDE, GAS_CONSTANT, MAX_DRAWS, MIN_DISTANCE, Moves,
     SAME_ENERGY, seed32,
 };
-use crate::core::geometry::{V3, centroid, sub};
+use crate::calc::{to_flat, to_points};
+use crate::core::geometry::{V3, add, centroid, sub};
 use crate::error::{Error, Result};
 use crate::fast::FastForceField;
 use crate::ff::ForceField;
@@ -51,7 +53,8 @@ struct ParamsGpu {
     rotation: f32,
     radius: f32,
     first: u32,
-    pad: [u32; 2],
+    anchored: u32,
+    pad: u32,
 }
 
 #[repr(C)]
@@ -77,7 +80,8 @@ impl CtlGpu {
 /// Appends the tables of the moves to `idx` and returns their position.
 fn push_moves(idx: &mut Vec<u32>, m: &Moves) -> usize {
     let tab = idx.len();
-    idx.resize(tab + 10, 0);
+    idx.resize(tab + 11, 0);
+    idx[tab + 10] = u(m.num_movable);
     let set = |idx: &mut Vec<u32>, k: usize, count: usize, recs: Vec<u32>| {
         idx[tab + 2 * k] = u(count);
         idx[tab + 2 * k + 1] = u(idx.len());
@@ -121,16 +125,10 @@ pub(crate) fn run_chains(
     probe: u32,
     mut watch: impl FnMut(usize, usize, f64) -> bool,
 ) -> Result<Vec<Chain>> {
-    let src = Source::new(ff).ok_or_else(|| {
-        Error::InvalidArgument(
-            "basin hopping on the GPU needs a UFF, MMFF or GAFF force field in exact mode, without \
-             constraints or custom terms"
-                .into(),
-        )
-    })?;
-    let form = src.form.unwrap_or(Form::Uff);
+    let src = Source::new(ff, "basin hopping on the GPU")?;
+    let layout = Layout::new([&src]);
     let mut tables = Tables::default();
-    let packed = tables.pack(&src, form);
+    let packed = tables.pack(&src, &layout);
     let tab = push_moves(&mut tables.idx, moves);
     let ctx = &gpu.ctx;
     let lim = (ctx.limits().max_storage_buffer_binding_size)
@@ -150,19 +148,20 @@ pub(crate) fn run_chains(
         upload(ctx, "hopping par", &tables.par),
     ];
     let pipe = {
-        let mut p = gpu.hop_pipes.lock().unwrap_or_else(|e| e.into_inner());
-        let p = p[form as usize].get_or_insert_with(|| {
+        let p = gpu.hop_pipes.get(&layout, || {
             let consts = [
                 ("MAX_DRAWS", Const::U(MAX_DRAWS)),
                 ("DRAW_STRIDE", Const::U(DRAW_STRIDE)),
                 ("MIN_DISTANCE", Const::F(MIN_DISTANCE)),
                 ("SAME_ENERGY", Const::F(SAME_ENERGY)),
             ];
-            gpu.compile(form, &consts, WGSL)
+            gpu.compile(&layout, &consts, WGSL)
         });
         p[usize::from(n >= LARGE)].clone()
     };
 
+    // anchored chains keep one origin; the others are shifted all the time
+    let origin = moves.anchored.then(|| src.origin(&to_flat(&starts[0])));
     let mut chains = Vec::with_capacity(starts.len());
     let mut go = true;
     // equal batches rather than a small last one
@@ -178,7 +177,7 @@ pub(crate) fn run_chains(
         let nc = starts.len();
         let mut xyz = vec![[0.0, 0.0, 0.0, NONE]; nc * per_xyz];
         for (x, s) in xyz.chunks_mut(per_xyz).zip(starts) {
-            let c = centroid(s);
+            let c = origin.unwrap_or_else(|| centroid(s));
             for (x, p) in x.iter_mut().zip(s) {
                 let d = sub(*p, c);
                 *x = [d[0] as f32, d[1] as f32, d[2] as f32, NONE];
@@ -237,7 +236,8 @@ pub(crate) fn run_chains(
             rotation: moves.set.rotation as f32,
             radius: moves.max_radius as f32,
             first: u(first),
-            pad: [0; 2],
+            anchored: u32::from(moves.anchored),
+            pad: 0,
         };
         ctx.queue().write_buffer(&params, 0, bytemuck::bytes_of(&p));
         let submit = |back: &wgpu::Buffer| {
@@ -293,14 +293,17 @@ pub(crate) fn run_chains(
         util::map_blocking(ctx, &out, bytes);
         util::read_mapped(&out, 0, &mut xyz);
         out.unmap();
-        for (x, c) in xyz.chunks(per_xyz).zip(&ctls) {
+        for ((x, c), start) in xyz.chunks(per_xyz).zip(&ctls).zip(starts) {
             let from = if probe == 0 { n } else { 0 };
             let pool = x[from..]
                 .chunks(n)
                 .filter(|p| p[0][3] < NONE || probe != 0)
                 .map(|p| {
-                    let v = p.iter().map(|a| [a[0], a[1], a[2]].map(f64::from));
-                    (f64::from(p[0][3]), v.collect())
+                    let o = origin.unwrap_or_default();
+                    let v = p.iter().map(|a| add([a[0], a[1], a[2]].map(f64::from), o));
+                    let mut v = to_flat(&v.collect::<Vec<V3>>());
+                    restore_fixed(ff, &mut v, &to_flat(start));
+                    (f64::from(p[0][3]), to_points(&v))
                 })
                 .collect();
             chains.push(Chain {
@@ -324,6 +327,7 @@ mod tests {
     use crate::core::geometry::dist;
     use crate::fast::gpu::GpuContext;
     use crate::fast::{FastBuilder, FastOptions};
+    use crate::ff::Constraint;
     use crate::ff::mmff::MmffBuilder;
 
     fn molecules() -> Vec<crate::Molecule> {
@@ -340,11 +344,17 @@ mod tests {
 
     fn setup(
         m: &crate::Molecule,
+        fixed: bool,
     ) -> Option<(FastForceField, Moves, Vec<Vec<V3>>, BasinHoppingOptions)> {
         let opts = BasinHoppingOptions {
             num_chains: 40,
             num_hops: 6,
             start: HoppingStart::RandomPlacement,
+            constraints: (0..m.num_atoms())
+                .step_by(9)
+                .filter(|_| fixed)
+                .map(|i| Constraint::Fixed { i })
+                .collect(),
             ..Default::default()
         };
         let b = MmffBuilder {
@@ -352,7 +362,7 @@ mod tests {
             ..Default::default()
         };
         let ff = FastBuilder::new(b, FastOptions::exact())
-            .build_fast(m, &[])
+            .build_fast(m, &opts.constraints)
             .ok()?;
         let (moves, starts) = prepare(m, &opts).ok()?;
         Some((ff, moves, starts, opts))
@@ -367,8 +377,11 @@ mod tests {
         };
         let gpu = GpuMinimizer::new(&ctx);
         let mut kinds = [0; 3];
-        for m in molecules() {
-            let Some((ff, moves, starts, opts)) = setup(&m) else {
+        let fixed = |m: &crate::Molecule| setup(m, true);
+        let free = |m: &crate::Molecule| setup(m, false);
+        let all = molecules();
+        for (m, s) in (all.iter().map(|m| (m, free(m)))).chain(all.iter().map(|m| (m, fixed(m)))) {
+            let Some((ff, moves, starts, opts)) = s else {
                 continue;
             };
             let hop = 7;
@@ -381,14 +394,19 @@ mod tests {
                 };
                 let r = d.uniform(0)[0];
                 kinds[usize::from(r >= moves.split[0]) + usize::from(r >= moves.split[1])] += 1;
-                let o = centroid(s);
+                let o = if moves.anchored {
+                    centroid(&starts[0])
+                } else {
+                    centroid(s)
+                };
+                let shift = if moves.anchored { o } else { [0.0; 3] };
                 let s: Vec<V3> = s.iter().map(|p| sub(*p, o)).collect();
                 let mut x = s.clone();
                 moves.propose(&s, &d, &mut x);
                 assert!(x != s);
                 for (a, b) in x.iter().zip(&g.pool[0].1) {
                     // WGSL allows an error of 2^-11 in sin and cos
-                    assert!(dist(*a, *b) < 5e-3, "{} {a:?} {b:?}", m.name);
+                    assert!(dist(add(*a, shift), *b) < 5e-3, "{} {a:?} {b:?}", m.name);
                 }
             }
         }
@@ -403,7 +421,7 @@ mod tests {
             return;
         };
         let gpu = GpuMinimizer::new(&ctx);
-        let (ff, moves, starts, opts) = molecules().iter().find_map(setup).unwrap();
+        let (ff, moves, starts, opts) = molecules().iter().find_map(|m| setup(m, false)).unwrap();
         let starts: Vec<_> = starts.iter().cycle().take(500).cloned().collect();
         let got = run_chains(&gpu, &ff, &moves, &opts, &starts, u32::MAX, |_, _, _| true).unwrap();
         let mut sum = 0;
@@ -431,7 +449,7 @@ mod tests {
         };
         let gpu = GpuMinimizer::new(&ctx);
         for m in molecules() {
-            let Some((ff, moves, starts, opts)) = setup(&m) else {
+            let Some((ff, moves, starts, opts)) = setup(&m, false) else {
                 continue;
             };
             let run = || {

@@ -26,8 +26,9 @@ struct Params {
     radius: f32,
     // number of the first chain of the batch
     first: u32,
-    pad0: u32,
-    pad1: u32,
+    // fixed atoms or position constraints: the structures must not be shifted
+    anchored: u32,
+    pad: u32,
 }
 
 struct Ctl {
@@ -102,7 +103,8 @@ fn propose(hop: u32) {
     let tor = idx[P.tab + 1u];
     let nring = idx[P.tab + 2u];
     let ring = idx[P.tab + 3u];
-    let nmol = idx[P.tab + 4u];
+    // (the fragments that can move are the first ones)
+    let nmol = idx[P.tab + 10u];
     let mol = idx[P.tab + 5u];
     for (var draw = 0u; draw < MAX_DRAWS; draw++) {
         for (var a = lid; a < n; a += WG) {
@@ -261,7 +263,7 @@ fn settle(c: ptr<function, Ctl>) {
     storageBarrier();
     for (var a = lid; a < n; a += WG) {
         // around the origin, where f32 is finest
-        let v = vecs[vi(VX, a)].xyz - ctr;
+        let v = vecs[vi(VX, a)].xyz - select(ctr, vec3<f32>(0.0), P.anchored != 0u);
         if (e < top) {
             xyz[x0 + (at + 1u) * n + a] = vec4<f32>(v, e);
         }
